@@ -915,6 +915,7 @@ mod tests {
             subscription_expires_at: None,
             auth_mode: AuthMode::ChatGPT,
             auth_data: AuthData::ChatGPT {
+                metadata: Default::default(),
                 id_token: RedactedString::new("id-token"),
                 access_token: RedactedString::new("access-token"),
                 refresh_token: RedactedString::new("refresh-token"),

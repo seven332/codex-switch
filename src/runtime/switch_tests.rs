@@ -21,7 +21,7 @@ enum Case {
     ReconcileStaleDeferred,
 }
 
-fn account(name: &str) -> StoredAccount {
+pub(super) fn account(name: &str) -> StoredAccount {
     let claims = json!({"https://api.openai.com/auth":{
         "chatgpt_account_id":name,"chatgpt_user_id":name,"chatgpt_plan_type":"pro"}});
     let id_token = format!(
@@ -29,6 +29,7 @@ fn account(name: &str) -> StoredAccount {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
     );
     StoredAccount::new_chatgpt(NewChatGptAccount {
+        metadata: Default::default(),
         name: name.into(),
         email: None,
         plan_type: Some("pro".into()),
@@ -43,7 +44,7 @@ fn account(name: &str) -> StoredAccount {
     })
 }
 
-async fn socket_pair() -> (WsStream, ProxyClientStream) {
+pub(super) async fn socket_pair() -> (WsStream, ProxyClientStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (client, server) = tokio::join!(
         TcpStream::connect(listener.local_addr().unwrap()),
@@ -59,7 +60,7 @@ async fn socket_pair() -> (WsStream, ProxyClientStream) {
     )
 }
 
-async fn receive<S>(socket: &mut S) -> Value
+pub(super) async fn receive<S>(socket: &mut S) -> Value
 where
     S: futures_util::Stream<
             Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
@@ -73,7 +74,7 @@ where
     message_json(&message).unwrap().expect("JSON frame")
 }
 
-async fn quiet<S>(socket: &mut S)
+pub(super) async fn quiet<S>(socket: &mut S)
 where
     S: futures_util::Stream + Unpin,
 {
@@ -244,16 +245,8 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
     .await
     .unwrap();
     assert_eq!(receive(&mut server).await["id"], "approval");
-    send_json(
-        &mut server,
-        json!({"id":"refresh","method":"account/chatgptAuthTokens/refresh",
-        "params":{"reason":"unauthorized"}}),
-    )
-    .await
-    .unwrap();
-    let refreshed = receive(&mut server).await;
-    assert_eq!(refreshed["id"], "refresh");
-    assert_eq!(refreshed["result"]["chatgptAccountId"], a.name);
+    // Forced refresh and missing previousAccountId use a local OAuth server in
+    // auth_refresh_tests rather than returning the rejected token unchanged.
     send_json(&mut server, json!({"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"idle"}}})).await.unwrap();
     receive(&mut tui).await;
 
@@ -606,6 +599,8 @@ async fn failed_login_retry_after_reselection(
 #[test]
 fn refresh_without_previous_id_stays_on_runtime_identity() {
     let loaded = RuntimeLoadedAuth {
+        chatgpt_user_id: None,
+        access_token_fingerprint: [0; 32],
         account_id: "local-running".into(),
         account_label: "running".into(),
         chatgpt_account_id: "running".into(),
@@ -633,6 +628,8 @@ fn disconnect_during_login_forgets_unconfirmed_runtime_identity() {
     let (auth, _) = watch::channel(RuntimeAuthState::new(Instant::now()));
     let mut state = ProxyState::new(background, shared_runtime_auto_switch_coordinator(), auth);
     state.set_runtime_loaded_auth(RuntimeLoadedAuth {
+        chatgpt_user_id: None,
+        access_token_fingerprint: [0; 32],
         account_id: "a".into(),
         account_label: "a".into(),
         chatgpt_account_id: "a".into(),

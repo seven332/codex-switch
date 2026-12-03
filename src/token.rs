@@ -29,7 +29,7 @@ static TOKEN_REFRESH_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Serialize)]
 struct RefreshTokenRequest {
-    client_id: &'static str,
+    client_id: String,
     grant_type: &'static str,
     refresh_token: RedactedString,
 }
@@ -146,21 +146,37 @@ async fn refresh_chatgpt_tokens_locked(
     account: &StoredAccount,
     options: TokenRefreshOptions,
 ) -> Result<StoredAccount> {
-    let (current_refresh_token, current_account_id) = match &account.auth_data {
+    let (current_refresh_token, current_account_id, mut metadata) = match &account.auth_data {
         AuthData::ApiKey { .. } => return Ok(account.clone()),
         AuthData::ChatGPT {
             refresh_token,
             account_id,
+            metadata,
             ..
-        } => (refresh_token.clone(), account_id.clone()),
+        } => (refresh_token.clone(), account_id.clone(), metadata.clone()),
     };
 
     if current_refresh_token.expose_secret().trim().is_empty() {
         anyhow::bail!("Missing refresh token for account {}", account.name);
     }
 
-    let refreshed =
-        refresh_tokens_with_refresh_token(current_refresh_token.expose_secret()).await?;
+    let (endpoint, client_id) = refresh_authority(
+        metadata.oauth_provenance.as_ref(),
+        std::env::var(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR),
+    )?;
+    let refreshed = refresh_tokens_with_refresh_token(
+        current_refresh_token.expose_secret(),
+        &endpoint,
+        &client_id,
+    )
+    .await?;
+    if metadata
+        .oauth_provenance
+        .as_ref()
+        .is_some_and(|p| endpoint != format!("{}/oauth/token", p.issuer.trim_end_matches('/')))
+    {
+        metadata.oauth_provenance = None;
+    }
     let claims = refreshed
         .id_token
         .as_ref()
@@ -169,36 +185,45 @@ async fn refresh_chatgpt_tokens_locked(
                 .context("Token refresh response contains an invalid id_token")
         })
         .transpose()?;
+    if let (Some(expected), Some(actual)) = (
+        account.chatgpt_user_id.as_ref(),
+        claims.as_ref().and_then(|claims| claims.user_id.as_ref()),
+    ) {
+        anyhow::ensure!(
+            expected == actual,
+            "Token refresh changed the account user identity"
+        );
+    }
     let next_account_id =
         current_account_id.or_else(|| claims.as_ref().and_then(|claims| claims.account_id.clone()));
     let token_last_refresh_at = Utc::now();
 
-    let accounts_store = store::load_accounts()?;
-    let is_current = auth_json::current_stored_account_best_effort(&accounts_store)
-        .is_some_and(|current_account| current_account.id == account.id);
-    let updated = store::update_account_chatgpt_tokens(
-        &account.id,
-        store::ChatGptTokenUpdate {
-            id_token: refreshed.id_token,
-            access_token: refreshed.access_token,
-            refresh_token: refreshed.refresh_token,
-            chatgpt_account_id: next_account_id,
-            email: claims.as_ref().and_then(|claims| claims.email.clone()),
-            plan_type: claims.as_ref().and_then(|claims| claims.plan_type.clone()),
-            chatgpt_user_id: claims.as_ref().and_then(|claims| claims.user_id.clone()),
-            chatgpt_account_is_fedramp: claims.as_ref().map(|claims| claims.account_is_fedramp),
-            token_last_refresh_at,
-            subscription_expires_at: claims
-                .as_ref()
-                .and_then(|claims| claims.subscription_expires_at),
-        },
-    )?;
-
-    if options.write_current_auth && is_current {
-        auth_json::write_account_auth(&updated)?;
-    }
-
-    Ok(updated)
+    let expected = account.clone();
+    // Store lock contention must not block the proxy's callback deadline or traffic.
+    tokio::task::spawn_blocking(move || {
+        let updated = store::update_account_chatgpt_tokens(
+            &expected,
+            store::ChatGptTokenUpdate {
+                id_token: refreshed.id_token,
+                access_token: refreshed.access_token,
+                refresh_token: refreshed.refresh_token,
+                chatgpt_account_id: next_account_id,
+                email: claims.as_ref().and_then(|claims| claims.email.clone()),
+                plan_type: claims.as_ref().and_then(|claims| claims.plan_type.clone()),
+                chatgpt_user_id: claims.as_ref().and_then(|claims| claims.user_id.clone()),
+                chatgpt_account_is_fedramp: claims.as_ref().map(|claims| claims.account_is_fedramp),
+                token_last_refresh_at,
+                subscription_expires_at: claims
+                    .as_ref()
+                    .and_then(|claims| claims.subscription_expires_at),
+            },
+            metadata,
+        )?;
+        write_current_auth_if_requested(&updated, options)?;
+        Ok(updated)
+    })
+    .await
+    .context("Token persistence task failed")?
 }
 
 fn write_current_auth_if_requested(
@@ -235,18 +260,21 @@ fn chatgpt_auth_changed(left: &StoredAccount, right: &StoredAccount) -> bool {
                 access_token: left_access_token,
                 refresh_token: left_refresh_token,
                 account_id: left_account_id,
+                metadata: left_metadata,
             },
             AuthData::ChatGPT {
                 id_token: right_id_token,
                 access_token: right_access_token,
                 refresh_token: right_refresh_token,
                 account_id: right_account_id,
+                metadata: right_metadata,
             },
         ) => {
             left_id_token != right_id_token
                 || left_access_token != right_access_token
                 || left_refresh_token != right_refresh_token
                 || left_account_id != right_account_id
+                || left_metadata != right_metadata
                 || left.token_last_refresh_at != right.token_last_refresh_at
         }
         _ => false,
@@ -389,15 +417,19 @@ fn parse_jwt_expiration(token: &str) -> Option<DateTime<Utc>> {
         .and_then(|exp| DateTime::<Utc>::from_timestamp(exp, 0))
 }
 
-async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<RefreshTokenResponse> {
+async fn refresh_tokens_with_refresh_token(
+    refresh_token: &str,
+    endpoint: &str,
+    client_id: &str,
+) -> Result<RefreshTokenResponse> {
     let client = reqwest::Client::builder()
         .timeout(TOKEN_REFRESH_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("Failed to build token refresh HTTP client")?;
-    let endpoint = refresh_token_endpoint();
     let headers = codex_http::codex_default_headers()?;
     let body = RefreshTokenRequest {
-        client_id: CLIENT_ID,
+        client_id: client_id.to_string(),
         grant_type: "refresh_token",
         refresh_token: RedactedString::new(refresh_token),
     };
@@ -407,7 +439,7 @@ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<Refres
 
     for attempt in 1..=3u8 {
         match client
-            .post(&endpoint)
+            .post(endpoint)
             .headers(headers.clone())
             .header("Content-Type", "application/json")
             .json(&body)
@@ -431,7 +463,7 @@ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<Refres
         Some(resp) => resp,
         None => {
             let err = last_send_error.context("Failed to send token refresh request")?;
-            return Err(err.into());
+            return Err(err.without_url().into());
         }
     };
 
@@ -448,16 +480,50 @@ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<Refres
         .context("Failed to parse token refresh response")
 }
 
-fn refresh_token_endpoint() -> String {
-    refresh_token_endpoint_from_env(std::env::var(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR))
-}
-
-fn refresh_token_endpoint_from_env(value: Result<String, std::env::VarError>) -> String {
-    value
+fn refresh_authority(
+    provenance: Option<&crate::types::AccountOAuthProvenance>,
+    override_value: Result<String, std::env::VarError>,
+) -> Result<(String, String)> {
+    let (endpoint, client_id) = if let Some(provenance) = provenance {
+        let issuer = reqwest::Url::parse(&provenance.issuer)
+            .map_err(|_| anyhow::anyhow!("Invalid recorded OAuth issuer"))?;
+        anyhow::ensure!(
+            issuer.scheme() == "https"
+                && issuer.host_str().is_some()
+                && issuer.username().is_empty()
+                && issuer.password().is_none()
+                && issuer.query().is_none()
+                && issuer.fragment().is_none(),
+            "Recorded OAuth issuer must be an HTTPS URL without credentials, query or fragment"
+        );
+        anyhow::ensure!(
+            !provenance.client_id.trim().is_empty(),
+            "Recorded OAuth client ID is empty"
+        );
+        (
+            format!("{}/oauth/token", provenance.issuer.trim_end_matches('/')),
+            provenance.client_id.clone(),
+        )
+    } else {
+        (REFRESH_TOKEN_URL.to_string(), CLIENT_ID.to_string())
+    };
+    let endpoint = override_value
         .ok()
         .map(|endpoint| endpoint.trim().to_string())
         .filter(|endpoint| !endpoint.is_empty())
-        .unwrap_or_else(|| REFRESH_TOKEN_URL.to_string())
+        .unwrap_or(endpoint);
+    // Explicit overrides remain available for development/private auth routing.
+    let url = reqwest::Url::parse(&endpoint)
+        .map_err(|_| anyhow::anyhow!("Invalid OAuth refresh endpoint"))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "https" | "http")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+        "Invalid OAuth refresh endpoint"
+    );
+    Ok((endpoint, client_id))
 }
 
 #[cfg(test)]
@@ -466,7 +532,7 @@ mod tests {
 
     use super::{
         REFRESH_TOKEN_URL, TokenRefreshFileLock, auth_expired_or_needs_refresh,
-        create_token_refresh_lock_file, parse_jwt_expiration, refresh_token_endpoint_from_env,
+        create_token_refresh_lock_file, parse_jwt_expiration, refresh_authority,
         token_refresh_lock_belongs_to_owner,
     };
     use crate::types::{AuthData, AuthMode, StoredAccount};
@@ -512,7 +578,9 @@ mod tests {
     #[test]
     fn refresh_token_endpoint_uses_override_when_present() {
         assert_eq!(
-            refresh_token_endpoint_from_env(Ok(" https://example.com/oauth/token ".to_string())),
+            refresh_authority(None, Ok(" https://example.com/oauth/token ".to_string()))
+                .unwrap()
+                .0,
             "https://example.com/oauth/token"
         );
     }
@@ -520,9 +588,48 @@ mod tests {
     #[test]
     fn refresh_token_endpoint_uses_default_when_override_is_empty() {
         assert_eq!(
-            refresh_token_endpoint_from_env(Ok(" ".to_string())),
+            refresh_authority(None, Ok(" ".to_string())).unwrap().0,
             REFRESH_TOKEN_URL
         );
+    }
+
+    #[test]
+    fn recorded_oauth_authority_controls_refresh_without_using_jwt_claims() {
+        let mut provenance = crate::types::AccountOAuthProvenance {
+            issuer: "https://login.example.test/tenant/".into(),
+            client_id: "custom-client".into(),
+        };
+        let missing = || Err(std::env::VarError::NotPresent);
+        assert_eq!(
+            refresh_authority(Some(&provenance), missing()).unwrap(),
+            (
+                "https://login.example.test/tenant/oauth/token".into(),
+                "custom-client".into()
+            )
+        );
+        assert_eq!(
+            refresh_authority(Some(&provenance), Ok("http://127.0.0.1:1234/token".into()))
+                .unwrap()
+                .1,
+            "custom-client"
+        );
+        assert_eq!(
+            refresh_authority(None, missing()).unwrap().0,
+            REFRESH_TOKEN_URL
+        );
+        for issuer in [
+            "http://login.example.test",
+            "https://user:pass@example.test",
+            "https://example.test/?x=secret",
+            "https://example.test/#secret",
+            "file:///tmp/token",
+        ] {
+            provenance.issuer = issuer.into();
+            assert!(refresh_authority(Some(&provenance), missing()).is_err());
+        }
+        provenance.issuer = "https://example.test".into();
+        provenance.client_id = " ".into();
+        assert!(refresh_authority(Some(&provenance), missing()).is_err());
     }
 
     #[test]
@@ -565,7 +672,7 @@ mod tests {
         let access_token = "response-access-token-codex-switch-test-secret";
         let response_refresh_token = "response-refresh-token-codex-switch-test-secret";
         let request = super::RefreshTokenRequest {
-            client_id: super::CLIENT_ID,
+            client_id: super::CLIENT_ID.to_string(),
             grant_type: "refresh_token",
             refresh_token: request_refresh_token.into(),
         };
@@ -594,7 +701,7 @@ mod tests {
         let access_token = "response-access-token-json-compat-secret";
         let response_refresh_token = "response-refresh-token-json-compat-secret";
         let request = super::RefreshTokenRequest {
-            client_id: super::CLIENT_ID,
+            client_id: super::CLIENT_ID.to_string(),
             grant_type: "refresh_token",
             refresh_token: request_refresh_token.into(),
         };
@@ -656,6 +763,7 @@ mod tests {
             subscription_expires_at: None,
             auth_mode: AuthMode::ChatGPT,
             auth_data: AuthData::ChatGPT {
+                metadata: Default::default(),
                 id_token: "id-token".into(),
                 access_token: access_token.into(),
                 refresh_token: "refresh-token".into(),

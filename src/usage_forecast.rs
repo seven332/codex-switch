@@ -65,6 +65,7 @@ impl ForecastUnavailableReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForecastLimit {
+    Spending,
     FiveHour,
     Weekly,
     FiveHourAndWeekly,
@@ -161,6 +162,12 @@ fn build_forecast<'a>(
             continue;
         };
         if usage.error.is_some() {
+            continue;
+        }
+        if usage.availability.spend_control_reached == Some(true) {
+            // A spending cap has its own recovery policy; percentage-window resets
+            // cannot establish when this account becomes available again.
+            record_fallback_limit(&mut fallback_unavailable_limit, ForecastLimit::Spending);
             continue;
         }
         let known_limit = known_unavailable_limit(usage, now);
@@ -819,6 +826,7 @@ impl SimAccount<'_> {
             (None, None) => (None, None),
         };
         UsageInfo {
+            availability: Default::default(),
             account_id: self.account.id.clone(),
             limit_id: Some("codex".to_string()),
             limit_name: None,
@@ -898,6 +906,7 @@ impl ForecastLimit {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FiveHour => "5-hour",
+            Self::Spending => "spending limit",
             Self::Weekly => "weekly",
             Self::FiveHourAndWeekly => "5-hour and weekly",
             Self::Additional => "additional limit",
@@ -1601,6 +1610,30 @@ mod tests {
     }
 
     #[test]
+    fn spending_cap_never_contributes_forecast_capacity_or_window_recovery() {
+        let accounts = vec![chatgpt_account("a")];
+        let mut info = usage_info(&accounts[0].id, 20.0, 20.0, 120, 9_000);
+        info.availability.spend_control_reached = Some(true);
+        assert!(
+            crate::account_selector::usage_selection_metrics(&info, Default::default()).is_none()
+        );
+        let forecast = forecast_all_usage(
+            &accounts,
+            &HashMap::from([(accounts[0].id.clone(), info)]),
+            None,
+            NOW,
+        );
+        assert!(matches!(
+            forecast.outcome,
+            UsageForecastOutcome::Unavailable {
+                limited_by: ForecastLimit::Spending,
+                recovery_at: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn rate_limit_reached_accounts_are_unavailable_even_with_zero_rate() {
         let accounts = vec![chatgpt_account("a")];
         let mut info = usage_info(&accounts[0].id, 0.0, 0.0, 120, 9_000);
@@ -1956,6 +1989,7 @@ mod tests {
             subscription_expires_at: None,
             auth_mode: crate::types::AuthMode::ChatGPT,
             auth_data: AuthData::ChatGPT {
+                metadata: Default::default(),
                 id_token: RedactedString::new("id-token"),
                 access_token: RedactedString::new("access-token"),
                 refresh_token: RedactedString::new("refresh-token"),
@@ -1975,6 +2009,7 @@ mod tests {
         weekly_remaining_minutes: i64,
     ) -> UsageInfo {
         UsageInfo {
+            availability: Default::default(),
             account_id: account_id.to_string(),
             limit_id: Some("codex".to_string()),
             limit_name: None,
@@ -2003,6 +2038,7 @@ mod tests {
         remaining_minutes: i64,
     ) -> UsageInfo {
         UsageInfo {
+            availability: Default::default(),
             account_id: account_id.to_string(),
             limit_id: Some("codex".to_string()),
             limit_name: None,

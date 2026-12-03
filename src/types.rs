@@ -117,6 +117,7 @@ impl StoredAccount {
                 access_token: account.access_token,
                 refresh_token: account.refresh_token,
                 account_id: account.account_id,
+                metadata: account.metadata,
             },
             auto_switch_disabled: false,
             created_at: Utc::now(),
@@ -131,6 +132,7 @@ impl StoredAccount {
 
 #[derive(Debug, Clone)]
 pub struct NewChatGptAccount {
+    pub metadata: ChatGptAuthMetadata,
     pub name: String,
     pub email: Option<String>,
     pub plan_type: Option<String>,
@@ -160,18 +162,34 @@ impl fmt::Display for AuthMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AuthData {
     ApiKey {
         key: RedactedString,
     },
     ChatGPT {
+        #[serde(flatten)]
+        metadata: ChatGptAuthMetadata,
         id_token: RedactedString,
         access_token: RedactedString,
         refresh_token: RedactedString,
         account_id: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatGptAuthMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_provenance: Option<AccountOAuthProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_owner_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountOAuthProvenance {
+    pub issuer: String,
+    pub client_id: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -350,6 +368,8 @@ pub enum AuthJsonAuthMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenData {
+    #[serde(flatten)]
+    pub metadata: ChatGptAuthMetadata,
     #[serde(deserialize_with = "deserialize_id_token")]
     pub id_token: RedactedString,
     pub access_token: RedactedString,
@@ -369,6 +389,8 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageInfo {
+    #[serde(flatten)]
+    pub availability: UsageAvailability,
     pub account_id: String,
     pub limit_id: Option<String>,
     pub limit_name: Option<String>,
@@ -390,6 +412,30 @@ pub struct UsageInfo {
     #[serde(default)]
     pub additional_limits: Vec<UsageLimitInfo>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageAvailability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_usage_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordinary_limit_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_control_reached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub individual_limit: Option<SpendControlLimit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpendControlLimit {
+    pub limit: String,
+    pub used: String,
+    #[serde(alias = "remainingPercent")]
+    pub remaining_percent: i32,
+    #[serde(alias = "reset_at", alias = "resetsAt")]
+    pub resets_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -571,6 +617,7 @@ impl UsageInfo {
 
     pub fn error(account_id: String, error: String) -> Self {
         Self {
+            availability: Default::default(),
             account_id,
             limit_id: None,
             limit_name: None,
@@ -594,6 +641,7 @@ impl UsageInfo {
 
     pub fn unsupported(account_id: String) -> Self {
         Self {
+            availability: Default::default(),
             account_id,
             limit_id: None,
             limit_name: None,
@@ -641,6 +689,8 @@ impl UsageLimitInfo {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RateLimitStatusPayload {
+    #[serde(default)]
+    pub spend_control: Option<SpendControlStatus>,
     #[serde(rename = "plan_type")]
     pub plan_type: PlanType,
     #[serde(rename = "rate_limit", default)]
@@ -653,6 +703,12 @@ pub struct RateLimitStatusPayload {
     pub additional_rate_limits: Option<Option<Vec<AdditionalRateLimitDetails>>>,
     #[serde(rename = "rate_limit_reached_type", default)]
     pub rate_limit_reached_type: Option<Option<RateLimitReachedType>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpendControlStatus {
+    pub reached: Option<bool>,
+    pub individual_limit: Option<SpendControlLimit>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -878,6 +934,7 @@ mod tests {
             key: api_secret.into(),
         };
         let chatgpt_auth = AuthData::ChatGPT {
+            metadata: Default::default(),
             id_token: id_secret.into(),
             access_token: access_secret.into(),
             refresh_token: refresh_secret.into(),
@@ -885,6 +942,7 @@ mod tests {
         };
         let api_account = StoredAccount::new_api_key("api".to_string(), api_secret.to_string());
         let chatgpt_account = StoredAccount::new_chatgpt(NewChatGptAccount {
+            metadata: Default::default(),
             name: "chatgpt".to_string(),
             email: Some("user@example.com".to_string()),
             plan_type: Some("pro".to_string()),
@@ -915,6 +973,7 @@ mod tests {
 
         let api_account = StoredAccount::new_api_key("api".to_string(), api_secret.to_string());
         let chatgpt_account = StoredAccount::new_chatgpt(NewChatGptAccount {
+            metadata: Default::default(),
             name: "chatgpt".to_string(),
             email: None,
             plan_type: Some("pro".to_string()),
@@ -936,6 +995,7 @@ mod tests {
             auth_mode: Some(AuthJsonAuthMode::Chatgpt),
             openai_api_key: Some(api_secret.into()),
             tokens: Some(TokenData {
+                metadata: Default::default(),
                 id_token: id_secret.clone().into(),
                 access_token: access_secret.into(),
                 refresh_token: refresh_secret.into(),
@@ -1055,6 +1115,7 @@ mod tests {
     fn new_accounts_are_auto_switch_enabled() {
         let api_account = StoredAccount::new_api_key("api".to_string(), "sk-test".to_string());
         let chatgpt_account = StoredAccount::new_chatgpt(NewChatGptAccount {
+            metadata: Default::default(),
             name: "chatgpt".to_string(),
             email: None,
             plan_type: Some("pro".to_string()),

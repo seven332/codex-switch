@@ -124,6 +124,7 @@ fn import_from_auth_json_contents(content: &str, account_name: String) -> Result
             let claims = try_parse_chatgpt_id_token_claims(tokens.id_token.expose_secret())
                 .context("ChatGPT auth.json contains an invalid id_token")?;
             Ok(StoredAccount::new_chatgpt(NewChatGptAccount {
+                metadata: tokens.metadata,
                 name: account_name,
                 email: claims.email,
                 plan_type: claims.plan_type,
@@ -162,6 +163,7 @@ fn create_auth_json(account: &StoredAccount) -> Result<AuthDotJson> {
             access_token,
             refresh_token,
             account_id,
+            metadata,
         } => {
             try_parse_chatgpt_id_token_claims(id_token.expose_secret())
                 .context("Stored ChatGPT account contains an invalid id_token")?;
@@ -169,6 +171,7 @@ fn create_auth_json(account: &StoredAccount) -> Result<AuthDotJson> {
                 auth_mode: Some(AuthJsonAuthMode::Chatgpt),
                 openai_api_key: None,
                 tokens: Some(TokenData {
+                    metadata: metadata.clone(),
                     id_token: id_token.clone(),
                     access_token: access_token.clone(),
                     refresh_token: refresh_token.clone(),
@@ -220,6 +223,25 @@ mod tests {
         assert_eq!(tokens.access_token.expose_secret(), "access-token");
         assert_eq!(tokens.refresh_token.expose_secret(), "refresh-token");
         assert_eq!(tokens.account_id.as_deref(), Some("account-id"));
+    }
+
+    #[test]
+    fn oauth_metadata_round_trips_without_inventing_legacy_metadata() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&account_auth_json_content(&chatgpt_account()).unwrap()).unwrap();
+        assert!(value["tokens"].get("oauth_provenance").is_none());
+        assert!(value["tokens"].get("login_owner_id").is_none());
+        value["tokens"]["oauth_provenance"] = serde_json::json!({
+            "issuer":"https://login.example.test/tenant", "client_id":"custom-client"
+        });
+        value["tokens"]["login_owner_id"] = "login-owner".into();
+        let imported =
+            import_from_auth_json_contents(&value.to_string(), "imported".into()).unwrap();
+        let stored: StoredAccount =
+            serde_json::from_str(&serde_json::to_string(&imported).unwrap()).unwrap();
+        let exported: serde_json::Value =
+            serde_json::from_str(&account_auth_json_content(&stored).unwrap()).unwrap();
+        assert_eq!(exported["tokens"], value["tokens"]);
     }
 
     #[test]
@@ -322,6 +344,7 @@ mod tests {
             access_token,
             refresh_token,
             account_id,
+            ..
         } = account.auth_data
         else {
             panic!("expected ChatGPT auth data");
@@ -528,6 +551,7 @@ mod tests {
 
     fn chatgpt_account() -> StoredAccount {
         StoredAccount::new_chatgpt(NewChatGptAccount {
+            metadata: Default::default(),
             name: "oauth".to_string(),
             email: Some("user@example.com".to_string()),
             plan_type: Some("plus".to_string()),

@@ -343,7 +343,10 @@ fn validate_candidate(account: &StoredAccount, usage: &UsageInfo) -> Option<Vali
 }
 
 fn validate_usage(usage: &UsageInfo) -> Option<ValidatedUsage> {
-    if usage.error.is_some() || usage.rate_limit_reached_type.is_some() {
+    if usage.error.is_some()
+        || usage.rate_limit_reached_type.is_some()
+        || usage.availability.spend_control_reached == Some(true)
+    {
         return None;
     }
 

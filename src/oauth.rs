@@ -148,6 +148,13 @@ fn stored_account_from_tokens(
         .context("OAuth token response contains an invalid id_token")?;
 
     Ok(StoredAccount::new_chatgpt(NewChatGptAccount {
+        metadata: crate::types::ChatGptAuthMetadata {
+            oauth_provenance: Some(crate::types::AccountOAuthProvenance {
+                issuer: DEFAULT_ISSUER.to_string(),
+                client_id: CLIENT_ID.to_string(),
+            }),
+            login_owner_id: Some(uuid::Uuid::new_v4().to_string()),
+        },
         name: account_name,
         email: claims.email,
         plan_type: claims.plan_type,

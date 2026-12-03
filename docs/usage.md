@@ -24,6 +24,14 @@ The output includes only the windows returned by ChatGPT. Known 5-hour, daily, w
 and annual windows are identified from their reported duration rather than their primary or
 secondary response position.
 
+Backend spending-control blocks appear as `status: spending limit reached` and exclude the account
+from automatic selection and forecast capacity, even when percentage windows are not full.
+Individual spending-limit details are shown when available; they can use credits or USD, or an
+unlimited cap. A percentage-window reset does not establish when a spending block will recover.
+Ordinary-quota availability is reported separately: ordinary quota being unavailable is not by
+itself proof that every model, credit, or Reserve path is blocked. codex-switch does not select
+Reserve models or spend reset credits automatically.
+
 ## Overall forecast
 
 `usage --all` prints an overall estimate for the enabled ChatGPT OAuth account pool. It models
@@ -74,3 +82,8 @@ JSON is written to stdout, while diagnostics and command errors remain on stderr
 uses `schema_version: 1` and omits API keys, ID tokens, access tokens, refresh tokens, and raw Codex
 auth JSON. Usage entries include optional Unix-seconds field
 `rate_limit_reset_credits_next_expires_at` when a future earned-credit expiration is known.
+Usage JSON also includes optional `spend_control_reached`, `individual_limit`,
+`ordinary_usage_allowed`, and `ordinary_limit_reached` fields when returned. Missing metadata is
+omitted rather than interpreted as recovery. Individual limits retain `limit`, `used`,
+`remaining_percent`, `resets_at`, and an optional `unit`; an unlimited cap's percentage is not a
+useful exhaustion indicator.

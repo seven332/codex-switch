@@ -350,10 +350,47 @@ pub struct ChatGptTokenUpdate {
 }
 
 pub fn update_account_chatgpt_tokens(
-    account_id: &str,
+    expected: &StoredAccount,
     update: ChatGptTokenUpdate,
+    metadata: crate::types::ChatGptAuthMetadata,
 ) -> Result<StoredAccount> {
-    mutate_accounts(|store| update_account_chatgpt_tokens_in_store(store, account_id, update))
+    mutate_accounts(|store| {
+        update_account_chatgpt_tokens_if_current(store, expected, update, metadata)
+    })
+}
+
+fn update_account_chatgpt_tokens_if_current(
+    store: &mut AccountsStore,
+    expected: &StoredAccount,
+    update: ChatGptTokenUpdate,
+    metadata: crate::types::ChatGptAuthMetadata,
+) -> Result<StoreUpdate<StoredAccount>> {
+    let current = store
+        .accounts
+        .iter()
+        .find(|a| a.id == expected.id)
+        .context("Account disappeared during token refresh")?;
+    anyhow::ensure!(
+        current.auth_data == expected.auth_data
+            && current.chatgpt_user_id == expected.chatgpt_user_id,
+        "Account credentials changed during token refresh; refusing to overwrite a newer login"
+    );
+    let result = update_account_chatgpt_tokens_in_store(store, &expected.id, update)?;
+    let StoreUpdate::Changed(mut updated) = result else {
+        return Ok(result);
+    };
+    if let AuthData::ChatGPT {
+        metadata: stored, ..
+    } = &mut updated.auth_data
+    {
+        *stored = metadata;
+    }
+    *store
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == expected.id)
+        .expect("updated account") = updated.clone();
+    Ok(StoreUpdate::Changed(updated))
 }
 
 fn add_account_to_store(
@@ -541,6 +578,7 @@ fn update_account_chatgpt_tokens_in_store(
             access_token: stored_access_token,
             refresh_token: stored_refresh_token,
             account_id: stored_account_id,
+            ..
         } => {
             if let Some(id_token) = update.id_token {
                 *stored_id_token = id_token;
@@ -780,6 +818,52 @@ mod tests {
         assert!(final_store.accounts.is_empty());
 
         fs::remove_dir_all(dir).expect("temp store should be removed");
+    }
+
+    #[test]
+    fn refresh_preserves_metadata_and_cannot_overwrite_a_new_login_owner() {
+        let mut account = chatgpt_account("account", Some("account-id"), "refresh", "id");
+        let metadata = crate::types::ChatGptAuthMetadata {
+            oauth_provenance: Some(crate::types::AccountOAuthProvenance {
+                issuer: "https://auth.example.test".into(),
+                client_id: "client".into(),
+            }),
+            login_owner_id: Some("old-login".into()),
+        };
+        if let AuthData::ChatGPT { metadata: m, .. } = &mut account.auth_data {
+            *m = metadata.clone();
+        }
+        let mut store = store_with_accounts(vec![account.clone()]);
+        let update = super::update_account_chatgpt_tokens_if_current(
+            &mut store,
+            &account,
+            token_update(),
+            metadata.clone(),
+        )
+        .unwrap();
+        assert!(matches!(update, super::StoreUpdate::Changed(_)));
+        let AuthData::ChatGPT {
+            metadata: actual, ..
+        } = &store.accounts[0].auth_data
+        else {
+            panic!()
+        };
+        assert_eq!(actual, &metadata);
+        store.accounts[0] = account.clone();
+        if let AuthData::ChatGPT { metadata: m, .. } = &mut store.accounts[0].auth_data {
+            m.login_owner_id = Some("new-login".into());
+        }
+        let before = store.accounts[0].auth_data.clone();
+        assert!(
+            super::update_account_chatgpt_tokens_if_current(
+                &mut store,
+                &account,
+                token_update(),
+                metadata
+            )
+            .is_err()
+        );
+        assert_eq!(store.accounts[0].auth_data, before);
     }
 
     #[test]
@@ -1035,6 +1119,7 @@ mod tests {
         id_token: &str,
     ) -> StoredAccount {
         StoredAccount::new_chatgpt(NewChatGptAccount {
+            metadata: Default::default(),
             name: name.to_string(),
             email: None,
             plan_type: None,
