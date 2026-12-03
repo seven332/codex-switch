@@ -7,7 +7,7 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 
 const CHILD_ENV: &str = "CODEX_SWITCH_TEST_DEFERRED_PROXY";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Case {
     Success,
     Supersede,
@@ -16,6 +16,9 @@ enum Case {
     UpgradeNoticeDuringLogin,
     AddNoticeDuringLogin,
     NoticeAfterLogin,
+    NewGenerationDuringLogin,
+    ReconcileStaleLogin,
+    ReconcileStaleDeferred,
 }
 
 fn account(name: &str) -> StoredAccount {
@@ -83,12 +86,22 @@ where
 }
 
 async fn command(tx: &mpsc::Sender<RuntimeCommand>, account: &StoredAccount) -> RuntimeLoginResult {
-    let (completion, result) = oneshot::channel();
-    tx.send(RuntimeCommand::LoginPreparedAccount(
+    submit_command(
+        tx,
         RuntimeLoginCommand::fire_and_forget(
             prepare_login_from_fresh_account(account.clone()).unwrap(),
-        )
-        .with_completion(completion),
+        ),
+    )
+    .await
+}
+
+async fn submit_command(
+    tx: &mpsc::Sender<RuntimeCommand>,
+    command: RuntimeLoginCommand,
+) -> RuntimeLoginResult {
+    let (completion, result) = oneshot::channel();
+    tx.send(RuntimeCommand::LoginPreparedAccount(
+        command.with_completion(completion),
     ))
     .await
     .unwrap();
@@ -105,11 +118,8 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
     let (commands, mut command_rx) = mpsc::channel(4);
     let (background, _background_rx) = mpsc::channel(4);
     let (runtime_auth, _) = watch::channel(RuntimeAuthState::new(Instant::now()));
-    let mut state = ProxyState::new(
-        background,
-        shared_runtime_auto_switch_coordinator(),
-        runtime_auth,
-    );
+    let coordinator = shared_runtime_auto_switch_coordinator();
+    let mut state = ProxyState::new(background.clone(), coordinator.clone(), runtime_auth);
     let payload = external_auth_payload_from_fresh_account(a.clone()).unwrap();
     state.set_runtime_loaded_auth(runtime_loaded_auth_from_account_and_payload(a, &payload));
     let task = tokio::spawn(async move {
@@ -160,6 +170,16 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
     notified.success_notification = match case {
         Case::AddNoticeDuringLogin => None,
         Case::UpgradeNoticeDuringLogin => Some(runtime_auth_json_switch_notification(selected)),
+        Case::NewGenerationDuringLogin
+        | Case::ReconcileStaleLogin
+        | Case::ReconcileStaleDeferred => {
+            notified.generation = Some(coordinator.current_generation());
+            Some(RuntimeLoginSuccessNotification::Client(
+                RuntimeClientNotification::Warning {
+                    message: "obsolete generation notice".into(),
+                },
+            ))
+        }
         _ => Some(RuntimeLoginSuccessNotification::Client(
             RuntimeClientNotification::Warning {
                 message: "synthetic switch completed".into(),
@@ -170,10 +190,34 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
         .send(RuntimeCommand::LoginPreparedAccount(notified))
         .await
         .unwrap();
+    let mut duplicate = RuntimeLoginCommand::fire_and_forget(
+        prepare_login_from_fresh_account(selected.clone()).unwrap(),
+    );
+    if matches!(
+        case,
+        Case::NewGenerationDuringLogin | Case::ReconcileStaleLogin | Case::ReconcileStaleDeferred
+    ) {
+        duplicate.generation = Some(coordinator.current_generation());
+    }
     assert!(matches!(
-        command(&commands, selected).await,
+        submit_command(&commands, duplicate).await,
         RuntimeLoginResult::Deferred(_)
     ));
+
+    if case == Case::ReconcileStaleDeferred {
+        assert_eq!(
+            queue_hard_auto_switch(&background, &coordinator, AutoSwitchLoginMode::SwitchedOnly),
+            BackgroundAutoSwitchQueueStatus::Queued
+        );
+        let mut notified = RuntimeLoginCommand::fire_and_forget(
+            prepare_login_from_fresh_account(selected.clone()).unwrap(),
+        );
+        notified.success_notification = Some(runtime_auth_json_switch_notification(selected));
+        assert!(matches!(
+            submit_command(&commands, notified).await,
+            RuntimeLoginResult::Deferred(_)
+        ));
+    }
 
     send_json(
         &mut server,
@@ -257,18 +301,41 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
     quiet(&mut tui).await; // No success warning before login acknowledgement.
     if matches!(
         case,
-        Case::UpgradeNoticeDuringLogin | Case::AddNoticeDuringLogin
+        Case::UpgradeNoticeDuringLogin
+            | Case::AddNoticeDuringLogin
+            | Case::NewGenerationDuringLogin
+            | Case::ReconcileStaleLogin
     ) {
+        if matches!(
+            case,
+            Case::NewGenerationDuringLogin | Case::ReconcileStaleLogin
+        ) {
+            // A hard-limit signal invalidates the generation while its login
+            // is still in flight. A fresh intent can select the same snapshot.
+            assert_eq!(
+                queue_hard_auto_switch(
+                    &background,
+                    &coordinator,
+                    AutoSwitchLoginMode::SwitchedOnly
+                ),
+                BackgroundAutoSwitchQueueStatus::Queued
+            );
+        }
         let mut notified = RuntimeLoginCommand::fire_and_forget(
             prepare_login_from_fresh_account(selected.clone()).unwrap(),
         );
-        notified.success_notification = Some(if case == Case::AddNoticeDuringLogin {
-            runtime_auth_json_switch_notification(selected)
-        } else {
-            RuntimeLoginSuccessNotification::Client(RuntimeClientNotification::Warning {
-                message: "synthetic switch completed".into(),
-            })
-        });
+        if case == Case::NewGenerationDuringLogin {
+            notified.generation = Some(coordinator.current_generation());
+        }
+        notified.success_notification = Some(
+            if matches!(case, Case::AddNoticeDuringLogin | Case::ReconcileStaleLogin) {
+                runtime_auth_json_switch_notification(selected)
+            } else {
+                RuntimeLoginSuccessNotification::Client(RuntimeClientNotification::Warning {
+                    message: "synthetic switch completed".into(),
+                })
+            },
+        );
         let (completion, result) = oneshot::channel();
         commands
             .send(RuntimeCommand::LoginPreparedAccount(
@@ -327,7 +394,10 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
             .unwrap();
         let warning = receive(&mut tui).await;
         assert_eq!(warning["method"], "warning");
-        if case == Case::AddNoticeDuringLogin {
+        if matches!(
+            case,
+            Case::AddNoticeDuringLogin | Case::ReconcileStaleLogin | Case::ReconcileStaleDeferred
+        ) {
             assert!(
                 warning["params"]["message"]
                     .as_str()
@@ -418,7 +488,11 @@ async fn runtime_switch_protocol_sequences() {
         Case::UpgradeNoticeDuringLogin,
         Case::AddNoticeDuringLogin,
         Case::NoticeAfterLogin,
+        Case::NewGenerationDuringLogin,
+        Case::ReconcileStaleLogin,
+        Case::ReconcileStaleDeferred,
     ] {
+        eprintln!("protocol scenario: {case:?}");
         scenario(&a, &b, &c, case).await;
     }
     for replacement in [&a, &c] {

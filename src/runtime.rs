@@ -2574,6 +2574,10 @@ impl ProxyState {
         if let Some(previous) = self.deferred_login.as_mut()
             && previous.prepared.account_id == command.prepared.account_id
             && previous.expected_snapshot == command.expected_snapshot
+            && previous.generation.is_none_or(|generation| {
+                self.runtime_auto_switch_coordinator
+                    .is_current_generation(generation)
+            })
         {
             merge_runtime_login_success_notification(
                 &mut command.success_notification,
@@ -2583,6 +2587,7 @@ impl ProxyState {
         if self.pending_login_status_and_merge_notification(
             &command.prepared.account_id,
             command.expected_snapshot.as_ref(),
+            command.generation,
             command.success_notification.clone(),
         ) == PendingLoginStatus::Matching
         {
@@ -2708,6 +2713,7 @@ impl ProxyState {
         match self.pending_login_status_and_merge_notification(
             &prepared.account_id,
             expected_snapshot.as_ref(),
+            generation,
             success_notification.clone(),
         ) {
             PendingLoginStatus::None => {}
@@ -2829,6 +2835,7 @@ impl ProxyState {
         &mut self,
         account_id: &str,
         expected_snapshot: Option<&CurrentAccountSnapshot>,
+        generation: Option<u64>,
         success_notification: Option<RuntimeLoginSuccessNotification>,
     ) -> PendingLoginStatus {
         let mut has_pending_login = false;
@@ -2837,6 +2844,7 @@ impl ProxyState {
                 PendingInternalRequest::Login {
                     account_id: pending_account_id,
                     expected_snapshot: pending_snapshot,
+                    generation: pending_generation,
                     success_notification: pending_success_notification,
                     ..
                 } => {
@@ -2844,6 +2852,17 @@ impl ProxyState {
                     if pending_account_id == account_id
                         && pending_snapshot.as_ref() == expected_snapshot
                     {
+                        // Admission validated this new intent. Let it own the
+                        // matching in-flight result, without reviving a notice
+                        // from a superseded generation. The RPC/timer stay put.
+                        if pending_generation.is_some_and(|generation| {
+                            !self
+                                .runtime_auto_switch_coordinator
+                                .is_current_generation(generation)
+                        }) {
+                            *pending_success_notification = None;
+                        }
+                        *pending_generation = generation;
                         merge_runtime_login_success_notification(
                             pending_success_notification,
                             success_notification.clone(),
@@ -2867,7 +2886,7 @@ impl ProxyState {
         account_id: &str,
         expected_snapshot: Option<&CurrentAccountSnapshot>,
     ) -> PendingLoginStatus {
-        self.pending_login_status_and_merge_notification(account_id, expected_snapshot, None)
+        self.pending_login_status_and_merge_notification(account_id, expected_snapshot, None, None)
     }
 }
 
@@ -5427,6 +5446,7 @@ mod tests {
         assert_eq!(
             state.pending_login_status_and_merge_notification(
                 "account-a",
+                None,
                 None,
                 Some(RuntimeLoginSuccessNotification::Client(
                     notification.clone()
