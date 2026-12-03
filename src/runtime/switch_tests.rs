@@ -13,6 +13,9 @@ enum Case {
     Supersede,
     Reject,
     RevertDuringLogin,
+    UpgradeNoticeDuringLogin,
+    AddNoticeDuringLogin,
+    NoticeAfterLogin,
 }
 
 fn account(name: &str) -> StoredAccount {
@@ -154,11 +157,15 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
     let mut notified = RuntimeLoginCommand::fire_and_forget(
         prepare_login_from_fresh_account(selected.clone()).unwrap(),
     );
-    notified.success_notification = Some(RuntimeLoginSuccessNotification::Client(
-        RuntimeClientNotification::Warning {
-            message: "synthetic switch completed".into(),
-        },
-    ));
+    notified.success_notification = match case {
+        Case::AddNoticeDuringLogin => None,
+        Case::UpgradeNoticeDuringLogin => Some(runtime_auth_json_switch_notification(selected)),
+        _ => Some(RuntimeLoginSuccessNotification::Client(
+            RuntimeClientNotification::Warning {
+                message: "synthetic switch completed".into(),
+            },
+        )),
+    };
     commands
         .send(RuntimeCommand::LoginPreparedAccount(notified))
         .await
@@ -248,6 +255,36 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
     assert_eq!(login["params"]["chatgptAccountId"], selected.name);
     quiet(&mut server).await;
     quiet(&mut tui).await; // No success warning before login acknowledgement.
+    if matches!(
+        case,
+        Case::UpgradeNoticeDuringLogin | Case::AddNoticeDuringLogin
+    ) {
+        let mut notified = RuntimeLoginCommand::fire_and_forget(
+            prepare_login_from_fresh_account(selected.clone()).unwrap(),
+        );
+        notified.success_notification = Some(if case == Case::AddNoticeDuringLogin {
+            runtime_auth_json_switch_notification(selected)
+        } else {
+            RuntimeLoginSuccessNotification::Client(RuntimeClientNotification::Warning {
+                message: "synthetic switch completed".into(),
+            })
+        });
+        let (completion, result) = oneshot::channel();
+        commands
+            .send(RuntimeCommand::LoginPreparedAccount(
+                notified.with_completion(completion),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(3), result)
+                .await
+                .unwrap()
+                .unwrap(),
+            RuntimeLoginResult::Deferred(_)
+        ));
+        quiet(&mut tui).await;
+    }
     if case == Case::RevertDuringLogin {
         auth_json::write_account_auth(a).unwrap();
         assert!(matches!(
@@ -288,12 +325,43 @@ async fn scenario(a: &StoredAccount, b: &StoredAccount, c: &StoredAccount, case:
         send_json(&mut server, json!({"id":login["id"],"result":{}}))
             .await
             .unwrap();
-        assert_eq!(receive(&mut tui).await["method"], "warning");
+        let warning = receive(&mut tui).await;
+        assert_eq!(warning["method"], "warning");
+        if case == Case::AddNoticeDuringLogin {
+            assert!(
+                warning["params"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("current auth.json changed")
+            );
+        } else {
+            assert_eq!(warning["params"]["message"], "synthetic switch completed");
+        }
         assert_eq!(receive(&mut server).await["id"], 2);
         assert_eq!(
             command(&commands, selected).await,
             RuntimeLoginResult::Success
         );
+        quiet(&mut tui).await; // A duplicate intent must not duplicate the warning.
+        if case == Case::NoticeAfterLogin {
+            let mut notified = RuntimeLoginCommand::fire_and_forget(
+                prepare_login_from_fresh_account(selected.clone()).unwrap(),
+            );
+            notified.success_notification = Some(RuntimeLoginSuccessNotification::Client(
+                RuntimeClientNotification::Warning {
+                    message: "late detailed reason".into(),
+                },
+            ));
+            commands
+                .send(RuntimeCommand::LoginPreparedAccount(notified))
+                .await
+                .unwrap();
+            assert_eq!(
+                receive(&mut tui).await["params"]["message"],
+                "late detailed reason"
+            );
+            quiet(&mut server).await; // No redundant login.
+        }
     }
     tui.close(None).await.unwrap();
     timeout(Duration::from_secs(3), task)
@@ -347,6 +415,9 @@ async fn runtime_switch_protocol_sequences() {
         Case::Supersede,
         Case::Reject,
         Case::RevertDuringLogin,
+        Case::UpgradeNoticeDuringLogin,
+        Case::AddNoticeDuringLogin,
+        Case::NoticeAfterLogin,
     ] {
         scenario(&a, &b, &c, case).await;
     }

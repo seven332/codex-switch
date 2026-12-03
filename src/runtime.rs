@@ -2359,7 +2359,9 @@ async fn proxy_websockets(
             command = runtime_commands.recv(), if runtime_commands_open => {
                 match command {
                     Some(RuntimeCommand::LoginPreparedAccount(prepared)) => {
-                        state.defer_runtime_login(prepared);
+                        if let Some(notification) = state.defer_runtime_login(prepared) {
+                            send_runtime_client_notification(&mut client_write, notification).await?;
+                        }
                     }
                     None => {
                         runtime_commands_open = false;
@@ -2518,10 +2520,13 @@ impl ProxyState {
         self.turn_gate.reset_connection();
     }
 
-    fn defer_runtime_login(&mut self, mut command: RuntimeLoginCommand) {
+    fn defer_runtime_login(
+        &mut self,
+        mut command: RuntimeLoginCommand,
+    ) -> Option<RuntimeClientNotification> {
         if let Some(result) = self.invalid_login_command(&command) {
             complete_runtime_login(command.completion.take(), result);
-            return;
+            return None;
         }
         if self.pending_login_account_id.is_none()
             && self.runtime_login_already_matches(
@@ -2533,9 +2538,11 @@ impl ProxyState {
             // replacement, but cannot undo a login already sent to the server.
             self.deferred_login = None;
             self.turn_gate.cancel_probe();
-            self.mark_runtime_login_already_matched(&command.prepared);
-            complete_runtime_login(command.completion.take(), RuntimeLoginResult::Success);
-            return;
+            return self.complete_already_matched_runtime_login(
+                &command.prepared,
+                command.completion,
+                command.success_notification,
+            );
         }
         if command.completion.is_some()
             && self.deferred_login_failure.as_ref().is_some_and(|failure| {
@@ -2545,7 +2552,7 @@ impl ProxyState {
         {
             let failure = self.deferred_login_failure.take().expect("matched failure");
             complete_runtime_login(command.completion.take(), failure.result);
-            return;
+            return None;
         }
         // A deferred intent is retained independently of the reconciler's RPC
         // timeout. Deferral does not consume its bounded failure/retry budget.
@@ -2565,10 +2572,21 @@ impl ProxyState {
                 previous.success_notification.take(),
             );
         }
+        if self.pending_login_status_and_merge_notification(
+            &command.prepared.account_id,
+            command.expected_snapshot.as_ref(),
+            command.success_notification.clone(),
+        ) == PendingLoginStatus::Matching
+        {
+            // The acknowledgement owns this notice even when a duplicate intent
+            // arrives after dispatch. Do not replay it after auth already matches.
+            command.success_notification = None;
+        }
         if self.deferred_login.is_none() {
             tracing::info!("runtime account login queued until Codex turns are idle");
         }
         self.deferred_login = Some(command);
+        None
     }
 
     fn invalid_login_command(&self, command: &RuntimeLoginCommand) -> Option<RuntimeLoginResult> {

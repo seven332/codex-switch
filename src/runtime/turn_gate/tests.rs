@@ -104,6 +104,67 @@ fn global_idle_releases_unsubscribed_turn_events() {
 }
 
 #[test]
+fn late_start_reply_cannot_resurrect_globally_settled_thread() {
+    for state in ["idle", "notLoaded", "closed"] {
+        let mut gate = gate();
+        gate.observe_client(&json!({"id":1,"method":"turn/start","params":{"threadId":"root"}}));
+        status(&mut gate, "root", "active");
+        // Turn events may be absent after unsubscribe; global state still flows.
+        if state == "closed" {
+            gate.observe_server(
+                &json!({"method":"thread/closed","params":{"threadId":"root"}}),
+                Instant::now(),
+            );
+        } else {
+            status(&mut gate, "root", state);
+        }
+        gate.observe_server(
+            &json!({"id":1,"result":{"turn":{"id":"turn","status":"inProgress"}}}),
+            Instant::now(),
+        );
+        verify_empty(&mut gate, Instant::now());
+    }
+}
+
+#[test]
+fn late_resume_snapshot_cannot_resurrect_globally_idle_thread() {
+    let mut gate = gate();
+    gate.observe_client(&json!({"id":1,"method":"thread/resume","params":{"threadId":"root"}}));
+    status(&mut gate, "root", "active");
+    status(&mut gate, "root", "idle");
+    gate.observe_server(
+        &json!({"id":1,"result":{"thread":{"id":"root","turns":[{
+            "id":"turn","status":"inProgress"
+        }]}}}),
+        Instant::now(),
+    );
+    verify_empty(&mut gate, Instant::now());
+}
+
+#[test]
+fn skipped_start_snapshot_still_requires_live_idle_verification() {
+    let mut gate = gate();
+    gate.observe_client(&json!({"id":1,"method":"turn/start","params":{"threadId":"root"}}));
+    status(&mut gate, "unrelated", "idle");
+    gate.observe_server(
+        &json!({"id":1,"result":{"turn":{"id":"turn","status":"inProgress"}}}),
+        Instant::now(),
+    );
+    let now = Instant::now();
+    let query = gate.next_query(now).unwrap();
+    reply(&mut gate, query, json!({"data":["root"]}));
+    let query = gate.next_query(now).unwrap();
+    reply(
+        &mut gate,
+        query,
+        json!({"thread":{"id":"root","status":{"type":"active"}}}),
+    );
+    assert!(gate.next_query(now).is_none());
+    assert!(!gate.ready());
+    assert!(!gate.holding());
+}
+
+#[test]
 fn discovery_checks_hidden_threads_and_all_pages() {
     let mut gate = gate();
     let now = Instant::now();

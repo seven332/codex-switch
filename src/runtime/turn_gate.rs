@@ -22,6 +22,11 @@ struct Activity {
     busy: bool,
 }
 
+struct PendingClientRequest {
+    thread: Option<String>,
+    revision: u64,
+}
+
 enum Query {
     List,
     Read(String),
@@ -43,7 +48,7 @@ pub(super) struct TurnGate {
     prefix: String,
     next_id: u64,
     initialized: bool,
-    requests: HashMap<String, Option<String>>,
+    requests: HashMap<String, PendingClientRequest>,
     activity: HashMap<String, Activity>,
     // Needed only while replies can still arrive for completed turns.
     finished: HashSet<(String, String)>,
@@ -97,10 +102,13 @@ impl TurnGate {
         {
             self.requests.insert(
                 id.to_string(),
-                value
-                    .pointer("/params/threadId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                PendingClientRequest {
+                    thread: value
+                        .pointer("/params/threadId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    revision: self.revision,
+                },
             );
         }
     }
@@ -246,17 +254,18 @@ impl TurnGate {
                     self.retry_at = now;
                 }
             }
-            if let Some(thread) = self.requests.remove(&id.to_string()) {
+            if let Some(request) = self.requests.remove(&id.to_string()) {
+                let fresh = request.revision == self.revision;
                 let thread = value
                     .pointer("/result/reviewThreadId")
                     .and_then(Value::as_str)
-                    .or(thread.as_deref());
+                    .or(request.thread.as_deref());
                 if let Some(thread) = thread
                     && let Some(turn) = value.pointer("/result/turn")
                 {
-                    self.observe_turn(thread, turn);
+                    self.observe_snapshot_turn(thread, turn, fresh);
                 }
-                self.observe_result(value.get("result"));
+                self.observe_result(value.get("result"), fresh);
                 if self.requests.is_empty() {
                     self.finished.clear();
                 }
@@ -271,7 +280,7 @@ impl TurnGate {
             .unwrap_or_default();
         let Some(thread) = params.get("threadId").and_then(Value::as_str) else {
             if method == "thread/started" {
-                self.observe_result(Some(params));
+                self.observe_result(Some(params), true);
             }
             return false;
         };
@@ -301,7 +310,7 @@ impl TurnGate {
         false
     }
 
-    fn observe_result(&mut self, result: Option<&Value>) {
+    fn observe_result(&mut self, result: Option<&Value>, fresh: bool) {
         let Some(result) = result else { return };
         // Do not import a response's potentially stale thread.status over a more
         // recent lifecycle notification. The final probe reads all loaded state.
@@ -310,8 +319,18 @@ impl TurnGate {
             && let Some(turns) = thread.get("turns").and_then(Value::as_array)
         {
             for turn in turns {
-                self.observe_turn(id, turn);
+                self.observe_snapshot_turn(id, turn, fresh);
             }
+        }
+    }
+
+    fn observe_snapshot_turn(&mut self, thread: &str, turn: &Value, fresh: bool) {
+        // A start/resume reply can contain an old inProgress snapshot after a
+        // global idle/closed event, even without a subscribed turn/completed.
+        // Do not resurrect it. A fresh metadata probe still checks all loaded
+        // threads before login, including work omitted from a stale snapshot.
+        if fresh || turn.get("status").and_then(Value::as_str) != Some("inProgress") {
+            self.observe_turn(thread, turn);
         }
     }
 
