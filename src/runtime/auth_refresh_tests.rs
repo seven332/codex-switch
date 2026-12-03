@@ -26,8 +26,10 @@ async fn external_refresh_protocol() {
             std::env::temp_dir().join(format!("codex-switch-refresh-test-{}", Uuid::new_v4()));
         fs::create_dir(&home).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let release_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let release_address = release_listener.local_addr().unwrap();
         let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
-        let mock = tokio::spawn(serve_refresh(listener, case.to_string()));
+        let mock = tokio::spawn(serve_refresh(listener, release_listener, case.to_string()));
         let output = timeout(
             Duration::from_secs(30),
             Command::new(std::env::current_exe().unwrap())
@@ -40,6 +42,10 @@ async fn external_refresh_protocol() {
                 .env("HOME", &home)
                 .env("CODEX_HOME", home.join(".codex"))
                 .env("CODEX_REFRESH_TOKEN_URL_OVERRIDE", endpoint)
+                .env(
+                    "CODEX_SWITCH_TEST_REFRESH_RELEASE",
+                    release_address.to_string(),
+                )
                 .env("NO_PROXY", "127.0.0.1")
                 .env("no_proxy", "127.0.0.1")
                 .env_remove("CODEX_SWITCH_HOME")
@@ -68,7 +74,7 @@ async fn external_refresh_protocol() {
     }
 }
 
-async fn serve_refresh(listener: TcpListener, case: String) {
+async fn serve_refresh(listener: TcpListener, release_listener: TcpListener, case: String) {
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut bytes = Vec::new();
     let request = loop {
@@ -93,10 +99,11 @@ async fn serve_refresh(listener: TcpListener, case: String) {
     };
     assert_eq!(request["client_id"], "custom-client");
     assert_eq!(request["refresh_token"], "synthetic-refresh-running");
-    if case == "timeout" {
-        sleep(Duration::from_secs(10)).await;
-    } else {
-        sleep(Duration::from_millis(300)).await;
+    if matches!(case.as_str(), "success" | "timeout") {
+        // The child releases only after its concurrency/deadline assertions.
+        // A separate listener makes signal and OAuth arrival ordering irrelevant.
+        let (mut release, _) = release_listener.accept().await.unwrap();
+        assert_eq!(release.read_u8().await.unwrap(), 1);
     }
     let response = if case == "redirect" {
         format!(
@@ -264,6 +271,9 @@ async fn run_case(case: &str) {
             .unwrap();
         assert!(matches!(rx.await.unwrap(), RuntimeLoginResult::Deferred(_)));
     }
+    if case == "success" {
+        release_refresh().await;
+    }
     let reply = if slow {
         let frame = timeout(Duration::from_secs(10), server.next())
             .await
@@ -286,6 +296,9 @@ async fn run_case(case: &str) {
     }
     if slow {
         drop(store_lock.take());
+        if case == "timeout" {
+            release_refresh().await;
+        }
         timeout(Duration::from_secs(5), async {
             loop {
                 let current = store::get_account_by_selector(&running.id).unwrap();
@@ -333,4 +346,10 @@ async fn run_case(case: &str) {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+async fn release_refresh() {
+    let address = std::env::var("CODEX_SWITCH_TEST_REFRESH_RELEASE").unwrap();
+    let mut release = TcpStream::connect(address).await.unwrap();
+    release.write_u8(1).await.unwrap();
 }
