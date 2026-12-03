@@ -78,7 +78,8 @@ rejected token has not expired. It stays bound to the running stored account, no
 on-disk replacement. Proxy traffic continues while refresh runs, and overlapping refresh callbacks
 are rejected. The callback has an eight-second reply budget, below Codex's ten-second deadline.
 If it times out, the pending OAuth operation can still finish and save rotated credentials; it does
-not send a late success or rewrite the selected `auth.json`. Runtime login waits for that operation
+not send a late success or rewrite the selected `auth.json`. Queued or running credential writes
+retain the refresh locks even if their async waiter is cancelled. Runtime login waits for that operation
 to settle. Terminating the process can still interrupt pending work.
 
 An account that runs out of quota can still fail its current turn before the next turn uses the

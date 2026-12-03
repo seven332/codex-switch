@@ -49,6 +49,12 @@ struct TokenRefreshFileLock {
     lock_id: String,
 }
 
+struct TokenRefreshGuard {
+    // Release the file lock before allowing another in-process refresh.
+    _file: TokenRefreshFileLock,
+    _process: tokio::sync::MutexGuard<'static, ()>,
+}
+
 impl Drop for TokenRefreshFileLock {
     fn drop(&mut self) {
         release_token_refresh_file_lock(&self.path, &self.lock_id);
@@ -128,8 +134,11 @@ async fn refresh_chatgpt_tokens_with_options(
         return Ok(account.clone());
     }
 
-    let _guard = TOKEN_REFRESH_LOCK.lock().await;
-    let _file_lock = acquire_token_refresh_file_lock().await?;
+    let process = TOKEN_REFRESH_LOCK.lock().await;
+    let guard = TokenRefreshGuard {
+        _file: acquire_token_refresh_file_lock().await?,
+        _process: process,
+    };
     let latest_account = latest_account_for_refresh(account)?;
 
     if chatgpt_auth_changed(account, &latest_account)
@@ -139,12 +148,13 @@ async fn refresh_chatgpt_tokens_with_options(
         return Ok(latest_account);
     }
 
-    refresh_chatgpt_tokens_locked(&latest_account, options).await
+    refresh_chatgpt_tokens_locked(&latest_account, options, guard).await
 }
 
 async fn refresh_chatgpt_tokens_locked(
     account: &StoredAccount,
     options: TokenRefreshOptions,
+    guard: TokenRefreshGuard,
 ) -> Result<StoredAccount> {
     let (current_refresh_token, current_account_id, mut metadata) = match &account.auth_data {
         AuthData::ApiKey { .. } => return Ok(account.clone()),
@@ -177,6 +187,25 @@ async fn refresh_chatgpt_tokens_locked(
     {
         metadata.oauth_provenance = None;
     }
+    persist_chatgpt_tokens(
+        account,
+        refreshed,
+        current_account_id,
+        metadata,
+        options,
+        guard,
+    )
+    .await
+}
+
+async fn persist_chatgpt_tokens(
+    account: &StoredAccount,
+    refreshed: RefreshTokenResponse,
+    current_account_id: Option<String>,
+    metadata: crate::types::ChatGptAuthMetadata,
+    options: TokenRefreshOptions,
+    guard: TokenRefreshGuard,
+) -> Result<StoredAccount> {
     let claims = refreshed
         .id_token
         .as_ref()
@@ -201,6 +230,9 @@ async fn refresh_chatgpt_tokens_locked(
     let expected = account.clone();
     // Store lock contention must not block the proxy's callback deadline or traffic.
     tokio::task::spawn_blocking(move || {
+        // Blocking work outlives a cancelled waiter. Keep both refresh locks
+        // until rotation is saved so another refresh cannot reuse the old token.
+        let _guard = guard;
         let updated = store::update_account_chatgpt_tokens(
             &expected,
             store::ChatGptTokenUpdate {
@@ -663,6 +695,113 @@ mod tests {
         assert!(!lock_path.exists());
 
         std::fs::remove_dir_all(dir).expect("temp lock dir should be removed");
+    }
+
+    #[test]
+    fn cancelled_persistence_waiter_keeps_refresh_locks_until_saved() {
+        const CHILD_ENV: &str = "CODEX_SWITCH_TEST_CANCELLED_PERSISTENCE";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let (home, _) = temp_lock_path("cancelled-persistence");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "token::tests::cancelled_persistence_waiter_keeps_refresh_locks_until_saved",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("HOME", &home)
+                .env("CODEX_HOME", home.join(".codex"))
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(home).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(home.starts_with(std::env::temp_dir()));
+        assert!(
+            home.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("codex-switch-cancelled-persistence-")
+        );
+        assert_eq!(
+            crate::store::config_dir().unwrap(),
+            home.join(".codex-switch")
+        );
+        let account = crate::store::add_account(test_chatgpt_account("old-access".into())).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Hold the sole blocking worker so persistence is definitely queued,
+            // then cancel its waiter before any storage operation can finish.
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            ready.await.unwrap();
+            let guard = super::TokenRefreshGuard {
+                _process: super::TOKEN_REFRESH_LOCK.lock().await,
+                _file: super::acquire_token_refresh_file_lock().await.unwrap(),
+            };
+            let lock_path = super::token_refresh_lock_path().unwrap();
+            let mut persistence = Box::pin(super::persist_chatgpt_tokens(
+                &account,
+                super::RefreshTokenResponse {
+                    id_token: None,
+                    access_token: Some("new-access".into()),
+                    refresh_token: Some("rotated-refresh".into()),
+                },
+                None,
+                Default::default(),
+                super::TokenRefreshOptions {
+                    write_current_auth: false,
+                },
+                guard,
+            ));
+            assert!(futures_util::poll!(&mut persistence).is_pending());
+            drop(persistence);
+            let held_in_process = super::TOKEN_REFRESH_LOCK.try_lock().is_err();
+            let held_on_disk = lock_path.exists();
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert!(
+                held_in_process,
+                "cancelled waiter released the refresh mutex before persistence"
+            );
+            assert!(
+                held_on_disk,
+                "cancelled waiter removed the refresh file lock before persistence"
+            );
+            let _guard = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                super::TOKEN_REFRESH_LOCK.lock(),
+            )
+            .await
+            .unwrap();
+            assert!(!lock_path.exists());
+            let stored = crate::store::get_account_by_selector(&account.id).unwrap();
+            let AuthData::ChatGPT {
+                access_token,
+                refresh_token,
+                ..
+            } = stored.auth_data
+            else {
+                panic!()
+            };
+            assert_eq!(access_token.expose_secret(), "new-access");
+            assert_eq!(refresh_token.expose_secret(), "rotated-refresh");
+        });
     }
 
     #[test]
