@@ -57,6 +57,20 @@ codex-switch cannot refresh or switch those credentials safely.
 
 Login and import reject accounts that match an existing stored auth identity.
 
+Optional Codex OAuth provenance (`issuer` / `client_id`) and `login_owner_id` are preserved through
+storage, token rotation, switching, and export. Older files without these fields remain supported;
+new logins record the authority actually used and a new login owner. Older codex-switch versions
+may discard this metadata when writing the account again.
+
+Import only credential files you trust: recorded provenance controls where refresh credentials
+are sent. Recorded issuers must use HTTPS without embedded credentials, query strings or fragments;
+refresh requests do not follow redirects. JWT claims never supply the refresh authority. The
+explicit `CODEX_REFRESH_TOKEN_URL_OVERRIDE` environment variable still overrides the endpoint,
+including HTTP endpoints for local testing, while retaining the recorded client ID. A successful
+refresh through a different endpoint clears recorded provenance rather than claiming the original
+authority issued the rotated credentials. Records without provenance use the standard OpenAI
+issuer and CLI client ID.
+
 ## Export an account
 
 Export prints a Codex-compatible `auth.json` to stdout by default:

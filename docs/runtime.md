@@ -19,7 +19,7 @@ The default policy prefers an eligible account when every canonical usage window
 account is at zero. A missing 5-hour or weekly window is ignored rather than treated as zero; when
 both windows are reported, both must be zero for this priority to apply.
 
-Accounts that are out of credits, rate-limited, usage-limited, at 100% usage, or disabled are not
+Accounts that are out of credits, rate-limited, usage-limited, blocked by spending control, at 100% usage, or disabled are not
 replacement candidates. A disabled current account is kept while it remains usable. API key
 accounts are not usage-checkable and are skipped.
 
@@ -72,6 +72,15 @@ The on-disk current account can already be the selected replacement while a mana
 still finishing work on the previous account. Token refresh remains tied to that session's
 running account, and the TUI switch notification is emitted only after successful runtime login.
 Each managed session waits for its own activity to finish.
+
+An external-token refresh callback after `401 Unauthorized` requests a new credential even if the
+rejected token has not expired. It stays bound to the running stored account, not the selected
+on-disk replacement. Proxy traffic continues while refresh runs, and overlapping refresh callbacks
+are rejected. The callback has an eight-second reply budget, below Codex's ten-second deadline.
+If it times out, the pending OAuth operation can still finish and save rotated credentials; it does
+not send a late success or rewrite the selected `auth.json`. Queued or running credential writes
+retain the refresh locks even if their async waiter is cancelled. Runtime login waits for that operation
+to settle. Terminating the process can still interrupt pending work.
 
 An account that runs out of quota can still fail its current turn before the next turn uses the
 replacement. Waiting avoids changing identity underneath an active response (which recent Codex

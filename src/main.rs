@@ -744,6 +744,24 @@ fn format_usage(
     if let Some(status) = unavailable_status {
         lines.push(status);
     }
+    if info.availability.ordinary_usage_allowed == Some(false)
+        || info.availability.ordinary_limit_reached == Some(true)
+    {
+        lines.push("ordinary quota: unavailable (other usage modes may differ)".to_string());
+    }
+    if let Some(limit) = &info.availability.individual_limit {
+        let unit = match limit.unit.as_deref() {
+            None | Some("credit") => "credits",
+            Some(unit) => unit,
+        };
+        lines.push(format!(
+            "spending: {} / {} {} used, resets {}",
+            limit.used,
+            limit.limit,
+            unit,
+            format_reset_timestamp(limit.resets_at, now)
+        ));
+    }
     lines.extend(format_limit_windows(info.windows(), "", now));
     if let Some(credits) = format_credits(info) {
         lines.push(credits);
@@ -795,6 +813,10 @@ fn format_limit_status(kind: &str) -> String {
 fn format_usage_unavailable_status(info: &UsageInfo) -> Option<String> {
     if info.error.is_some() {
         return None;
+    }
+
+    if info.availability.spend_control_reached == Some(true) {
+        return Some("status: spending limit reached".to_string());
     }
 
     if let Some(kind) = &info.rate_limit_reached_type {
@@ -1368,6 +1390,31 @@ mod tests {
     }
 
     #[test]
+    fn usage_output_distinguishes_spending_control_and_unlimited_caps() {
+        let account = StoredAccount::new_api_key("test".into(), "synthetic".into());
+        let mut info = usage_info_with_additional_limit(&account.id, 1_800_000_000);
+        info.availability = crate::types::UsageAvailability {
+            spend_control_reached: Some(true),
+            ordinary_usage_allowed: Some(false),
+            individual_limit: Some(crate::types::SpendControlLimit {
+                limit: "unlimited".into(),
+                used: "12".into(),
+                remaining_percent: 100,
+                resets_at: 1_800_000_060,
+                unit: Some("usd".into()),
+            }),
+            ..Default::default()
+        };
+        info.rate_limit_reached_type = Some("rate_limit_reached".into());
+        let output = format_usage(&account, &info, false, 1_800_000_000, false);
+        assert!(output.contains("[UNAVAILABLE]"));
+        assert!(output.contains("status: spending limit reached"));
+        assert!(output.contains("ordinary quota: unavailable (other usage modes may differ)"));
+        assert!(output.contains("spending: 12 / unlimited usd used"));
+        assert!(!output.contains("spending: 100%"));
+    }
+
+    #[test]
     fn usage_output_omits_all_window_rows_when_both_slots_are_absent() {
         let now = 1_800_000_000;
         let account = StoredAccount::new_api_key("work".to_string(), "sk-test".to_string());
@@ -1737,6 +1784,7 @@ mod tests {
         let chatgpt_store = AccountsStore {
             version: 1,
             accounts: vec![StoredAccount::new_chatgpt(NewChatGptAccount {
+                metadata: Default::default(),
                 name: "work".to_string(),
                 email: None,
                 plan_type: Some("pro".to_string()),
@@ -1802,6 +1850,7 @@ mod tests {
 
     fn usage_info_with_additional_limit(account_id: &str, now: i64) -> UsageInfo {
         UsageInfo {
+            availability: Default::default(),
             account_id: account_id.to_string(),
             limit_id: None,
             limit_name: None,

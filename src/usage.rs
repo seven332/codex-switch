@@ -684,6 +684,21 @@ fn sync_usage_metadata_best_effort_with(
 }
 
 fn convert_payload_to_usage_info(account_id: &str, payload: RateLimitStatusPayload) -> UsageInfo {
+    let ordinary = payload
+        .rate_limit
+        .as_ref()
+        .and_then(|details| details.as_deref());
+    let availability = crate::types::UsageAvailability {
+        ordinary_usage_allowed: ordinary.map(|limit| limit.allowed),
+        ordinary_limit_reached: ordinary.map(|limit| limit.limit_reached),
+        spend_control_reached: payload
+            .spend_control
+            .as_ref()
+            .and_then(|control| control.reached),
+        individual_limit: payload
+            .spend_control
+            .and_then(|control| control.individual_limit),
+    };
     let plan_type = Some(payload.plan_type.as_str().to_string());
     let rate_limit_reached_type = payload
         .rate_limit_reached_type
@@ -712,6 +727,7 @@ fn convert_payload_to_usage_info(account_id: &str, payload: RateLimitStatusPaylo
         .map(|summary| summary.available_count);
 
     UsageInfo {
+        availability,
         account_id: account_id.to_string(),
         limit_id: preferred.limit_id,
         limit_name: preferred.limit_name,
@@ -827,6 +843,39 @@ mod tests {
             .expect("serialize request"),
             serde_json::json!({ "redeem_request_id": "redeem-123" })
         );
+    }
+
+    #[test]
+    fn spending_control_and_ordinary_quota_survive_http_normalization() {
+        let payload = serde_json::json!({
+            "plan_type":"pro", "rate_limit": {"allowed":false, "limit_reached":true},
+            "spend_control": {"reached":true, "individual_limit":{
+                "limit":"100", "used":"100", "remaining_percent":0, "reset_at":1_900_000_000, "unit":"usd"
+            }}
+        });
+        let info = convert_payload_to_usage_info("a", serde_json::from_value(payload).unwrap());
+        assert_eq!(info.availability.ordinary_usage_allowed, Some(false));
+        assert_eq!(info.availability.ordinary_limit_reached, Some(true));
+        assert_eq!(info.availability.spend_control_reached, Some(true));
+        assert_eq!(
+            info.availability
+                .individual_limit
+                .as_ref()
+                .unwrap()
+                .unit
+                .as_deref(),
+            Some("usd")
+        );
+        assert!(crate::auto_switch::usage_requires_switch(&info));
+        for reached in [serde_json::Value::Null, serde_json::json!(false)] {
+            let payload = serde_json::json!({"plan_type":"pro", "rate_limit":{"allowed":false,"limit_reached":true},
+                "spend_control":{"reached":reached}});
+            let info = convert_payload_to_usage_info("a", serde_json::from_value(payload).unwrap());
+            assert!(
+                !crate::auto_switch::usage_requires_switch(&info),
+                "ordinary quota is not a total spending block"
+            );
+        }
     }
 
     #[test]
@@ -1212,6 +1261,7 @@ mod tests {
 
     fn test_usage_info(account_id: &str) -> UsageInfo {
         UsageInfo {
+            availability: Default::default(),
             account_id: account_id.to_string(),
             limit_id: Some("codex".to_string()),
             limit_name: None,

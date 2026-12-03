@@ -43,7 +43,11 @@ use crate::types::{AuthData, StoredAccount};
 
 mod turn_gate;
 use turn_gate::TurnGate;
+mod auth_refresh;
+use auth_refresh::AuthRefresh;
 
+#[cfg(test)]
+mod auth_refresh_tests;
 #[cfg(test)]
 mod switch_tests;
 
@@ -192,6 +196,8 @@ impl RuntimeAuthState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RuntimeLoadedAuth {
+    chatgpt_user_id: Option<String>,
+    access_token_fingerprint: [u8; 32],
     account_id: String,
     account_label: String,
     chatgpt_account_id: String,
@@ -1428,18 +1434,21 @@ fn auth_serialized_credentials_match(left: &StoredAccount, right: &StoredAccount
                 access_token: left_access_token,
                 refresh_token: left_refresh_token,
                 account_id: left_account_id,
+                metadata: left_metadata,
             },
             AuthData::ChatGPT {
                 id_token: right_id_token,
                 access_token: right_access_token,
                 refresh_token: right_refresh_token,
                 account_id: right_account_id,
+                metadata: right_metadata,
             },
         ) => {
             left_id_token == right_id_token
                 && left_access_token == right_access_token
                 && left_refresh_token == right_refresh_token
                 && left_account_id == right_account_id
+                && left_metadata == right_metadata
         }
         _ => false,
     }
@@ -2339,6 +2348,7 @@ async fn proxy_websockets(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
+        state.expire_auth_refresh(&mut app_server_write).await?;
         state
             .turn_gate
             .tick(Instant::now(), APP_SERVER_REQUEST_TIMEOUT)?;
@@ -2356,6 +2366,14 @@ async fn proxy_websockets(
         }
         tokio::select! {
             _ = tick.tick() => {}
+            result = async {
+                match state.auth_refresh.as_mut() {
+                    Some(refresh) => (&mut refresh.result).await,
+                    None => pending().await,
+                }
+            } => {
+                state.complete_auth_refresh(&mut app_server_write, result).await?;
+            }
             command = runtime_commands.recv(), if runtime_commands_open => {
                 match command {
                     Some(RuntimeCommand::LoginPreparedAccount(prepared)) => {
@@ -2420,6 +2438,7 @@ async fn proxy_websockets(
 }
 
 struct ProxyState {
+    auth_refresh: Option<AuthRefresh>,
     request_prefix: String,
     next_request_id: u64,
     pending_internal: HashMap<String, PendingInternalRequest>,
@@ -2463,6 +2482,7 @@ impl ProxyState {
         let runtime_auth_state = runtime_auth.borrow().clone();
         let request_prefix = format!("{INTERNAL_REQUEST_ID_PREFIX}{}", Uuid::new_v4());
         Self {
+            auth_refresh: None,
             turn_gate: TurnGate::new(request_prefix.clone()),
             deferred_login: None,
             deferred_login_failure: None,
@@ -2506,6 +2526,7 @@ impl ProxyState {
     }
 
     fn clear_connection_pending(&mut self) {
+        self.abandon_auth_refresh_reply();
         if self.pending_login_account_id.is_some() {
             // A lost login reply does not prove the server kept the old auth.
             self.app_server_account_id = None;
@@ -2632,7 +2653,7 @@ impl ProxyState {
         app_server_write: &mut SplitSink<WsStream, Message>,
         client_write: &mut SplitSink<ProxyClientStream, Message>,
     ) -> Result<()> {
-        if self.pending_login_account_id.is_some() {
+        if self.pending_login_account_id.is_some() || self.auth_refresh.is_some() {
             return Ok(());
         }
         let Some(command) = self.deferred_login.as_ref() else {
@@ -3164,24 +3185,7 @@ async fn handle_app_server_proxy_message(
             && value.get("method").and_then(Value::as_str)
                 == Some("account/chatgptAuthTokens/refresh")
         {
-            let mut request = value;
-            let fallback = if state.pending_login_account_id.is_none() {
-                state.runtime_auth_state.loaded.as_ref()
-            } else {
-                None
-            };
-            if pin_refresh_to_runtime_account(&mut request, fallback) {
-                if let Some(loaded_auth) = handle_server_request(app_server_write, request).await? {
-                    state.set_runtime_loaded_auth(loaded_auth);
-                }
-            } else {
-                send_error_response(
-                    app_server_write,
-                    request.get("id").cloned(),
-                    "Cannot refresh credentials without a known running account identity",
-                )
-                .await?;
-            }
+            state.start_auth_refresh(app_server_write, value).await?;
             should_forward = false;
         } else if usage_limit_error_requires_switch(&value) {
             auto_switch_trigger = RateLimitAutoSwitchTrigger::Hard;
@@ -3306,6 +3310,8 @@ struct AccountRateLimitsUpdatedParams {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppServerRateLimitSnapshot {
+    spend_control_reached: Option<bool>,
+    individual_limit: Option<crate::types::SpendControlLimit>,
     limit_id: Option<String>,
     limit_name: Option<String>,
     primary: Option<AppServerRateLimitWindow>,
@@ -3318,6 +3324,11 @@ struct AppServerRateLimitSnapshot {
 impl AppServerRateLimitSnapshot {
     fn into_usage_info(self) -> crate::types::UsageInfo {
         crate::types::UsageInfo {
+            availability: crate::types::UsageAvailability {
+                spend_control_reached: self.spend_control_reached,
+                individual_limit: self.individual_limit,
+                ..Default::default()
+            },
             account_id: String::new(),
             limit_id: self.limit_id,
             limit_name: self.limit_name,
@@ -3451,55 +3462,6 @@ fn login_request_from_payload(request_id: Value, payload: &ExternalAuthPayload) 
     })
 }
 
-async fn handle_server_request<S>(
-    websocket: &mut S,
-    request: Value,
-) -> Result<Option<RuntimeLoadedAuth>>
-where
-    S: Sink<Message> + Unpin,
-    S::Error: std::error::Error + Send + Sync + 'static,
-{
-    let id = request.get("id").cloned();
-    let method = request.get("method").and_then(Value::as_str);
-    match method {
-        Some("account/chatgptAuthTokens/refresh") => {
-            let previous_account_id = request
-                .get("params")
-                .and_then(|params| params.get("previousAccountId"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            match refresh_external_auth(previous_account_id).await {
-                Ok(refreshed) => {
-                    let payload = refreshed.payload;
-                    let loaded_auth =
-                        runtime_loaded_auth_from_account_and_payload(&refreshed.account, &payload);
-                    send_json(
-                        websocket,
-                        json!({
-                            "id": id,
-                            "result": {
-                                "accessToken": payload.access_token,
-                                "chatgptAccountId": payload.chatgpt_account_id,
-                                "chatgptPlanType": payload.chatgpt_plan_type
-                            }
-                        }),
-                    )
-                    .await?;
-                    Ok(Some(loaded_auth))
-                }
-                Err(err) => {
-                    send_error_response(websocket, id, &err.to_string()).await?;
-                    Ok(None)
-                }
-            }
-        }
-        _ => {
-            send_error_response(websocket, id, "unsupported request").await?;
-            Ok(None)
-        }
-    }
-}
-
 struct RefreshedExternalAuth {
     account: StoredAccount,
     payload: ExternalAuthPayload,
@@ -3534,32 +3496,6 @@ fn pin_refresh_to_runtime_account(request: &mut Value, loaded: Option<&RuntimeLo
         }
     }
     false
-}
-
-async fn refresh_external_auth(
-    previous_account_id: Option<String>,
-) -> Result<RefreshedExternalAuth> {
-    let account = find_refresh_account(previous_account_id.as_deref())?;
-    let account = token::ensure_chatgpt_tokens_fresh(&account).await?;
-    let payload = external_auth_payload_from_fresh_account(account.clone())?;
-    Ok(RefreshedExternalAuth { account, payload })
-}
-
-fn find_refresh_account(previous_account_id: Option<&str>) -> Result<StoredAccount> {
-    let store = store::load_accounts()?;
-    if let Some(previous_account_id) = previous_account_id {
-        return store
-            .accounts
-            .into_iter()
-            .find(|account| chatgpt_account_id(account).as_deref() == Some(previous_account_id))
-            .with_context(|| {
-                format!("No stored account matches ChatGPT account id {previous_account_id}")
-            });
-    }
-
-    auth_json::current_stored_account(&store)?
-        .filter(|account| matches!(account.auth_data, AuthData::ChatGPT { .. }))
-        .context("No current ChatGPT account available for auth refresh")
 }
 
 fn chatgpt_account_id(account: &StoredAccount) -> Option<String> {
@@ -3601,6 +3537,7 @@ fn prepare_login_from_fresh_account(account: StoredAccount) -> Result<PreparedAc
 }
 
 struct ExternalAuthPayload {
+    chatgpt_user_id: Option<String>,
     access_token: String,
     chatgpt_account_id: String,
     chatgpt_plan_type: Option<String>,
@@ -3613,6 +3550,7 @@ fn external_auth_payload_from_fresh_account(account: StoredAccount) -> Result<Ex
             account_id,
             ..
         } => Ok(ExternalAuthPayload {
+            chatgpt_user_id: account.chatgpt_user_id,
             access_token: access_token.into_inner(),
             chatgpt_account_id: account_id
                 .filter(|account_id| !account_id.trim().is_empty())
@@ -3630,6 +3568,8 @@ fn runtime_loaded_auth_from_prepared(
     current_snapshot: Option<CurrentAccountSnapshot>,
 ) -> RuntimeLoadedAuth {
     RuntimeLoadedAuth {
+        chatgpt_user_id: prepared.payload.chatgpt_user_id.clone(),
+        access_token_fingerprint: auth_refresh::token_fingerprint(&prepared.payload.access_token),
         account_id: prepared.account_id.clone(),
         account_label: prepared.account_label.clone(),
         chatgpt_account_id: prepared.payload.chatgpt_account_id.clone(),
@@ -3648,6 +3588,8 @@ fn runtime_loaded_auth_from_account_and_payload(
         .map(|_| current_account_snapshot_for_account(account));
     RuntimeLoadedAuth {
         account_id: account.id.clone(),
+        chatgpt_user_id: account.chatgpt_user_id.clone(),
+        access_token_fingerprint: auth_refresh::token_fingerprint(&payload.access_token),
         account_label: display_safe_account_label(account),
         chatgpt_account_id: payload.chatgpt_account_id.clone(),
         access_token_expires_at: token::access_token_expires_at(&payload.access_token),
@@ -4225,6 +4167,32 @@ mod tests {
             classify_rate_limit_notification(&available_notification),
             RateLimitAutoSwitchTrigger::None
         );
+    }
+
+    #[test]
+    fn spend_control_only_notification_triggers_recheck_without_windows() {
+        for (reached, expected) in [
+            (Some(true), RateLimitAutoSwitchTrigger::Hard),
+            (Some(false), RateLimitAutoSwitchTrigger::None),
+            (None, RateLimitAutoSwitchTrigger::None),
+        ] {
+            let message = json!({"method":"account/rateLimits/updated", "params":{"rateLimits":{
+                "spendControlReached": reached, "individualLimit": {"limit":"unlimited", "used":"2",
+                    "remainingPercent":100,"resetsAt":1_900_000_000,"unit":"credit"}
+            }}});
+            assert_eq!(classify_rate_limit_notification(&message), expected);
+            let snapshot: super::AppServerRateLimitSnapshot =
+                serde_json::from_value(message["params"]["rateLimits"].clone()).unwrap();
+            assert_eq!(
+                snapshot
+                    .into_usage_info()
+                    .availability
+                    .individual_limit
+                    .unwrap()
+                    .limit,
+                "unlimited"
+            );
+        }
     }
 
     #[test]
@@ -5805,6 +5773,7 @@ mod tests {
             account_id: account_id.to_string(),
             account_label: format!("{account_id} ({account_id})"),
             payload: ExternalAuthPayload {
+                chatgpt_user_id: None,
                 access_token: "access-token".to_string(),
                 chatgpt_account_id: account_id.to_string(),
                 chatgpt_plan_type: Some("pro".to_string()),
@@ -5845,6 +5814,8 @@ mod tests {
 
     fn runtime_loaded_auth(account_id: &str) -> RuntimeLoadedAuth {
         RuntimeLoadedAuth {
+            chatgpt_user_id: None,
+            access_token_fingerprint: [0; 32],
             account_id: account_id.to_string(),
             account_label: format!("{account_id} ({account_id})"),
             chatgpt_account_id: account_id.to_string(),
@@ -5951,6 +5922,7 @@ mod tests {
 
     fn chatgpt_account(account_id: &str) -> StoredAccount {
         let mut account = StoredAccount::new_chatgpt(NewChatGptAccount {
+            metadata: Default::default(),
             name: account_id.to_string(),
             email: None,
             plan_type: Some("pro".to_string()),

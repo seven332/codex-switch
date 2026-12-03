@@ -3895,6 +3895,7 @@ fn chatgpt_account(id: &str, last_used_at: Option<chrono::DateTime<Utc>>) -> Sto
         subscription_expires_at: None,
         auth_mode: AuthMode::ChatGPT,
         auth_data: AuthData::ChatGPT {
+            metadata: Default::default(),
             id_token: "id-token".into(),
             access_token: "access-token".into(),
             refresh_token: "refresh-token".into(),
@@ -3954,6 +3955,7 @@ fn usage_info_with_windows(
     weekly_window_minutes: i64,
 ) -> UsageInfo {
     UsageInfo {
+        availability: Default::default(),
         account_id: account_id.to_string(),
         limit_id: Some("codex".to_string()),
         limit_name: None,

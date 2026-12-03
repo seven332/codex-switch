@@ -429,6 +429,10 @@ fn assess_usage(info: &UsageInfo) -> UsageDecision {
         return UsageDecision::Error(error.clone());
     }
 
+    if info.availability.spend_control_reached == Some(true) {
+        return UsageDecision::Unavailable("spending limit reached".to_string());
+    }
+
     if let Some(kind) = info.rate_limit_reached_type.as_deref() {
         return UsageDecision::Unavailable(rate_limit_reason(kind));
     }
@@ -524,6 +528,21 @@ mod tests {
             assess_usage(&info),
             UsageDecision::Unavailable("credits balance is 0".to_string())
         );
+    }
+
+    #[test]
+    fn spending_control_excludes_unexhausted_and_windowless_accounts() {
+        let mut info = usage_info();
+        info.availability.spend_control_reached = Some(true);
+        assert_eq!(
+            assess_usage(&info),
+            UsageDecision::Unavailable("spending limit reached".into())
+        );
+        info.primary_used_percent = None;
+        info.secondary_used_percent = None;
+        assert!(super::usage_requires_switch(&info));
+        info.availability.spend_control_reached = Some(false);
+        assert!(!super::usage_requires_switch(&info));
     }
 
     #[test]
@@ -1011,6 +1030,7 @@ mod tests {
 
     fn usage_info() -> UsageInfo {
         UsageInfo {
+            availability: Default::default(),
             account_id: "account-id".to_string(),
             limit_id: Some("codex".to_string()),
             limit_name: None,
@@ -1078,6 +1098,7 @@ mod tests {
             subscription_expires_at: None,
             auth_mode: AuthMode::ChatGPT,
             auth_data: AuthData::ChatGPT {
+                metadata: Default::default(),
                 id_token: "id-token".into(),
                 access_token: "access-token".into(),
                 refresh_token: "refresh-token".into(),

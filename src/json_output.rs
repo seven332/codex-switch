@@ -67,6 +67,8 @@ struct UsageAccountJson {
 
 #[derive(Debug, Clone, Serialize)]
 struct UsageInfoJson {
+    #[serde(flatten)]
+    availability: crate::types::UsageAvailability,
     status: &'static str,
     supported: bool,
     plan_type: Option<String>,
@@ -226,6 +228,7 @@ fn usage_info_json(info: &UsageInfo, show_additional: bool) -> UsageInfoJson {
     let status = usage_status(info, unavailable_reason.as_deref());
 
     UsageInfoJson {
+        availability: info.availability.clone(),
         status,
         supported,
         plan_type: info.plan_type.clone(),
@@ -384,6 +387,7 @@ mod tests {
         api.id = "api-account-id".to_string();
         api.created_at = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
         let oauth = StoredAccount::new_chatgpt(NewChatGptAccount {
+            metadata: Default::default(),
             name: "oauth".to_string(),
             email: Some("user@example.com".to_string()),
             plan_type: Some("pro".to_string()),
@@ -550,6 +554,19 @@ mod tests {
     }
 
     #[test]
+    fn usage_json_exposes_spending_and_ordinary_quota_independently() {
+        let mut info = UsageInfo::error("a".into(), "test".into());
+        info.error = None;
+        info.availability.spend_control_reached = Some(true);
+        info.availability.ordinary_usage_allowed = Some(false);
+        let value = serde_json::to_value(usage_info_json(&info, false)).unwrap();
+        assert_eq!(value["status"], "unavailable");
+        assert_eq!(value["unavailable_reason"], "spending limit reached");
+        assert_eq!(value["spend_control_reached"], true);
+        assert_eq!(value["ordinary_usage_allowed"], false);
+    }
+
+    #[test]
     fn usage_json_includes_additional_limits_when_requested() {
         let now = 1_800_000_000;
         let mut account = StoredAccount::new_api_key("work".to_string(), "sk-test".to_string());
@@ -693,6 +710,7 @@ mod tests {
 
     fn usage_info_with_additional_limit(account_id: &str, now: i64) -> UsageInfo {
         UsageInfo {
+            availability: Default::default(),
             account_id: account_id.to_string(),
             limit_id: Some("default".to_string()),
             limit_name: Some("Default".to_string()),
