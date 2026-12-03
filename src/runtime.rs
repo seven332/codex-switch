@@ -2528,6 +2528,14 @@ impl ProxyState {
             complete_runtime_login(command.completion.take(), result);
             return None;
         }
+        if self.deferred_login_failure.as_ref().is_some_and(|failure| {
+            failure.account_id != command.prepared.account_id
+                || failure.snapshot != command.expected_snapshot
+        }) {
+            // This result belongs to the previous intent, not a future selection
+            // of that same account. Invalid/stale commands above cannot clear it.
+            self.deferred_login_failure = None;
+        }
         if self.pending_login_account_id.is_none()
             && self.runtime_login_already_matches(
                 &command.prepared.account_id,

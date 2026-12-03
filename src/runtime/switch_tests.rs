@@ -421,6 +421,112 @@ async fn runtime_switch_protocol_sequences() {
     ] {
         scenario(&a, &b, &c, case).await;
     }
+    for replacement in [&a, &c] {
+        failed_login_retry_after_reselection(&a, &b, replacement).await;
+    }
+}
+
+async fn failed_login_retry_after_reselection(
+    running: &StoredAccount,
+    rejected: &StoredAccount,
+    replacement: &StoredAccount,
+) {
+    auth_json::write_account_auth(running).unwrap();
+    let (mut tui, proxy_client) = socket_pair().await;
+    let (proxy_server, mut server) = socket_pair().await;
+    let (commands, mut command_rx) = mpsc::channel(4);
+    let (background, _background_rx) = mpsc::channel(4);
+    let (runtime_auth, _) = watch::channel(RuntimeAuthState::new(Instant::now()));
+    let mut state = ProxyState::new(
+        background,
+        shared_runtime_auto_switch_coordinator(),
+        runtime_auth,
+    );
+    let payload = external_auth_payload_from_fresh_account(running.clone()).unwrap();
+    state.set_runtime_loaded_auth(runtime_loaded_auth_from_account_and_payload(
+        running, &payload,
+    ));
+    let task = tokio::spawn(async move {
+        proxy_websockets(proxy_client, proxy_server, &mut state, &mut command_rx).await
+    });
+    send_json(&mut tui, json!({"method":"initialized"}))
+        .await
+        .unwrap();
+    assert_eq!(receive(&mut server).await["method"], "initialized");
+
+    auth_json::write_account_auth(rejected).unwrap();
+    assert!(matches!(
+        command(&commands, rejected).await,
+        RuntimeLoginResult::Deferred(_)
+    ));
+    let query = receive(&mut server).await;
+    assert_eq!(query["method"], "thread/loaded/list");
+    send_json(&mut server, json!({"id":query["id"],"result":{"data":[]}}))
+        .await
+        .unwrap();
+    let login = receive(&mut server).await;
+    assert_eq!(login["method"], "account/login/start");
+    send_json(
+        &mut server,
+        json!({"id":login["id"],"error":{
+            "code":-32602,"message":"invalid_request: token rejected"
+        }}),
+    )
+    .await
+    .unwrap();
+    // A following forwarded frame proves the proxy processed the intercepted
+    // failure. Leave that failure unconsumed by the old reconcile attempt.
+    send_json(
+        &mut server,
+        json!({"method":"warning","params":{"message":"barrier"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receive(&mut tui).await["params"]["message"], "barrier");
+
+    auth_json::write_account_auth(replacement).unwrap();
+    let result = command(&commands, replacement).await;
+    if replacement.id == running.id {
+        assert_eq!(result, RuntimeLoginResult::Success);
+    } else {
+        assert!(matches!(result, RuntimeLoginResult::Deferred(_)));
+    }
+    auth_json::write_account_auth(rejected).unwrap();
+    assert!(
+        matches!(
+            command(&commands, rejected).await,
+            RuntimeLoginResult::Deferred(_)
+        ),
+        "reselecting an account must start a new attempt, not replay its old terminal failure"
+    );
+    let query = receive(&mut server).await;
+    assert_eq!(query["method"], "thread/loaded/list");
+    send_json(&mut server, json!({"id":query["id"],"result":{"data":[]}}))
+        .await
+        .unwrap();
+    let login = receive(&mut server).await;
+    assert_eq!(login["method"], "account/login/start");
+    assert_eq!(login["params"]["chatgptAccountId"], rejected.name);
+    send_json(&mut server, json!({"id":login["id"],"result":{}}))
+        .await
+        .unwrap();
+    send_json(
+        &mut server,
+        json!({"method":"warning","params":{"message":"applied"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receive(&mut tui).await["params"]["message"], "applied");
+    assert_eq!(
+        command(&commands, rejected).await,
+        RuntimeLoginResult::Success
+    );
+    tui.close(None).await.unwrap();
+    timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[test]
