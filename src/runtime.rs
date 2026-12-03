@@ -41,6 +41,12 @@ use crate::store;
 use crate::token;
 use crate::types::{AuthData, StoredAccount};
 
+mod turn_gate;
+use turn_gate::TurnGate;
+
+#[cfg(test)]
+mod switch_tests;
+
 const REMOTE_TOKEN_ENV: &str = "CODEX_SWITCH_REMOTE_TOKEN";
 const APP_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const APP_SERVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -2330,18 +2336,30 @@ async fn proxy_websockets(
     let (mut app_server_write, mut app_server_read) = app_server_websocket.split();
     let mut runtime_commands_open = true;
     let mut experimental_api_capability_pending = true;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
+        state
+            .turn_gate
+            .tick(Instant::now(), APP_SERVER_REQUEST_TIMEOUT)?;
+        state
+            .advance_deferred_login(&mut app_server_write, &mut client_write)
+            .await?;
+        while let Some(message) = state.turn_gate.pop_released() {
+            if let Some(value) = message_json(&message)? {
+                state.turn_gate.observe_client(&value);
+            }
+            app_server_write
+                .send(message)
+                .await
+                .context("Failed to release deferred Codex request")?;
+        }
         tokio::select! {
+            _ = tick.tick() => {}
             command = runtime_commands.recv(), if runtime_commands_open => {
                 match command {
                     Some(RuntimeCommand::LoginPreparedAccount(prepared)) => {
-                        if let Some(notification) = state
-                            .login_prepared_chatgpt_account(&mut app_server_write, prepared)
-                            .await?
-                        {
-                            send_runtime_client_notification(&mut client_write, notification).await?;
-                        }
+                        state.defer_runtime_login(prepared);
                     }
                     None => {
                         runtime_commands_open = false;
@@ -2354,6 +2372,16 @@ async fn proxy_websockets(
                 };
                 let message = message.context("Failed to read Codex websocket client message")?;
                 state.mark_activity(Instant::now());
+                if let Some(value) = message_json(&message)? {
+                    if state.turn_gate.should_hold(&value) {
+                        if !state.turn_gate.hold(message) {
+                            send_error_response(&mut client_write, value.get("id").cloned(),
+                                "Account switch is in progress; too many queued requests, please retry").await?;
+                        }
+                        continue;
+                    }
+                    state.turn_gate.observe_client(&value);
+                }
                 if !handle_client_proxy_message(
                     message,
                     &mut app_server_write,
@@ -2368,6 +2396,12 @@ async fn proxy_websockets(
                 };
                 let message = message.context("Failed to read Codex app-server websocket message")?;
                 state.mark_activity(Instant::now());
+                state.turn_gate.tick(Instant::now(), APP_SERVER_REQUEST_TIMEOUT)?;
+                if let Some(value) = message_json(&message)?
+                    && state.turn_gate.observe_server(&value, Instant::now())
+                {
+                    continue;
+                }
                 if !handle_app_server_proxy_message(
                     message,
                     &mut client_write,
@@ -2395,6 +2429,15 @@ struct ProxyState {
     runtime_auth: watch::Sender<RuntimeAuthState>,
     background_requests: mpsc::Sender<BackgroundRuntimeRequest>,
     runtime_auto_switch_coordinator: SharedRuntimeAutoSwitchCoordinator,
+    turn_gate: TurnGate,
+    deferred_login: Option<RuntimeLoginCommand>,
+    deferred_login_failure: Option<DeferredLoginFailure>,
+}
+
+struct DeferredLoginFailure {
+    account_id: String,
+    snapshot: Option<CurrentAccountSnapshot>,
+    result: RuntimeLoginResult,
 }
 
 enum PendingInternalRequest {
@@ -2416,8 +2459,12 @@ impl ProxyState {
         runtime_auth: watch::Sender<RuntimeAuthState>,
     ) -> Self {
         let runtime_auth_state = runtime_auth.borrow().clone();
+        let request_prefix = format!("{INTERNAL_REQUEST_ID_PREFIX}{}", Uuid::new_v4());
         Self {
-            request_prefix: format!("{INTERNAL_REQUEST_ID_PREFIX}{}", Uuid::new_v4()),
+            turn_gate: TurnGate::new(request_prefix.clone()),
+            deferred_login: None,
+            deferred_login_failure: None,
+            request_prefix,
             next_request_id: 1,
             pending_internal: HashMap::new(),
             app_server_account_id: None,
@@ -2457,9 +2504,150 @@ impl ProxyState {
     }
 
     fn clear_connection_pending(&mut self) {
+        if self.pending_login_account_id.is_some() {
+            // A lost login reply does not prove the server kept the old auth.
+            self.app_server_account_id = None;
+            self.app_server_account_label = None;
+            self.app_server_snapshot = None;
+            self.runtime_auth_state.loaded = None;
+            let _ = self.runtime_auth.send(self.runtime_auth_state.clone());
+        }
         self.cancel_pending_logins(RuntimeLoginResult::Transient(
             "Codex app-server connection closed before login completed".to_string(),
         ));
+        self.turn_gate.reset_connection();
+    }
+
+    fn defer_runtime_login(&mut self, mut command: RuntimeLoginCommand) {
+        if let Some(result) = self.invalid_login_command(&command) {
+            complete_runtime_login(command.completion.take(), result);
+            return;
+        }
+        if self.pending_login_account_id.is_none()
+            && self.runtime_login_already_matches(
+                &command.prepared.account_id,
+                command.expected_snapshot.as_ref(),
+            )
+        {
+            // A new intent to keep the running account supersedes a queued
+            // replacement, but cannot undo a login already sent to the server.
+            self.deferred_login = None;
+            self.turn_gate.cancel_probe();
+            self.mark_runtime_login_already_matched(&command.prepared);
+            complete_runtime_login(command.completion.take(), RuntimeLoginResult::Success);
+            return;
+        }
+        if command.completion.is_some()
+            && self.deferred_login_failure.as_ref().is_some_and(|failure| {
+                failure.account_id == command.prepared.account_id
+                    && failure.snapshot == command.expected_snapshot
+            })
+        {
+            let failure = self.deferred_login_failure.take().expect("matched failure");
+            complete_runtime_login(command.completion.take(), failure.result);
+            return;
+        }
+        // A deferred intent is retained independently of the reconciler's RPC
+        // timeout. Deferral does not consume its bounded failure/retry budget.
+        complete_runtime_login(
+            command.completion.take(),
+            RuntimeLoginResult::Deferred(
+                "Waiting for active Codex turns to finish before applying account credentials"
+                    .to_string(),
+            ),
+        );
+        if let Some(previous) = self.deferred_login.as_mut()
+            && previous.prepared.account_id == command.prepared.account_id
+            && previous.expected_snapshot == command.expected_snapshot
+        {
+            merge_runtime_login_success_notification(
+                &mut command.success_notification,
+                previous.success_notification.take(),
+            );
+        }
+        if self.deferred_login.is_none() {
+            tracing::info!("runtime account login queued until Codex turns are idle");
+        }
+        self.deferred_login = Some(command);
+    }
+
+    fn invalid_login_command(&self, command: &RuntimeLoginCommand) -> Option<RuntimeLoginResult> {
+        if token::access_token_expires_at(&command.prepared.payload.access_token)
+            .is_some_and(|expires| expires <= Utc::now())
+        {
+            // The reconciler prepares fresh credentials on its next attempt.
+            return Some(RuntimeLoginResult::Stale);
+        }
+        if command.generation.is_some_and(|g| {
+            !self
+                .runtime_auto_switch_coordinator
+                .is_current_generation(g)
+        }) {
+            return Some(RuntimeLoginResult::Stale);
+        }
+        let matches = match command.expected_snapshot.as_ref() {
+            Some(snapshot) => current_snapshot_matches(snapshot),
+            None => current_account_id_matches(&command.prepared.account_id),
+        };
+        match matches {
+            Ok(true) => None,
+            Ok(false) => Some(RuntimeLoginResult::Stale),
+            Err(error) => Some(RuntimeLoginResult::Transient(error.to_string())),
+        }
+    }
+
+    async fn advance_deferred_login(
+        &mut self,
+        app_server_write: &mut SplitSink<WsStream, Message>,
+        client_write: &mut SplitSink<ProxyClientStream, Message>,
+    ) -> Result<()> {
+        if self.pending_login_account_id.is_some() {
+            return Ok(());
+        }
+        let Some(command) = self.deferred_login.as_ref() else {
+            return Ok(());
+        };
+        if self.runtime_login_already_matches(
+            &command.prepared.account_id,
+            command.expected_snapshot.as_ref(),
+        ) {
+            let command = self
+                .deferred_login
+                .take()
+                .expect("checked deferred command");
+            self.turn_gate.cancel_probe();
+            if let Some(notification) = self.complete_already_matched_runtime_login(
+                &command.prepared,
+                command.completion,
+                command.success_notification,
+            ) {
+                send_runtime_client_notification(client_write, notification).await?;
+            }
+            return Ok(());
+        }
+        if let Some(query) = self.turn_gate.next_query(Instant::now()) {
+            send_json(app_server_write, query).await?;
+        }
+        if self.turn_gate.ready() {
+            let command = self
+                .deferred_login
+                .take()
+                .expect("checked deferred command");
+            if let Some(notification) = self
+                .login_prepared_chatgpt_account(app_server_write, command)
+                .await?
+            {
+                send_runtime_client_notification(client_write, notification).await?;
+            }
+            if let Some((id, PendingInternalRequest::Login { started_at, .. })) =
+                self.pending_internal.iter().next()
+            {
+                self.turn_gate.start_login(id.clone(), *started_at);
+            } else {
+                self.turn_gate.cancel_probe();
+            }
+        }
+        Ok(())
     }
 
     fn queue_hard_auto_switch(&self) -> BackgroundAutoSwitchQueueStatus {
@@ -2478,6 +2666,12 @@ impl ProxyState {
         app_server_write: &mut SplitSink<WsStream, Message>,
         command: RuntimeLoginCommand,
     ) -> Result<Option<RuntimeClientNotification>> {
+        self.clear_expired_pending_logins(Instant::now());
+        // Recheck only at admission and dispatch, not on every streamed token.
+        if let Some(result) = self.invalid_login_command(&command) {
+            complete_runtime_login(command.completion, result);
+            return Ok(None);
+        }
         let RuntimeLoginCommand {
             prepared,
             expected_snapshot,
@@ -2485,35 +2679,6 @@ impl ProxyState {
             completion,
             success_notification,
         } = command;
-        self.clear_expired_pending_logins(Instant::now());
-
-        if let Some(generation) = generation
-            && !self
-                .runtime_auto_switch_coordinator
-                .is_current_generation(generation)
-        {
-            complete_runtime_login(completion, RuntimeLoginResult::Stale);
-            return Ok(None);
-        }
-
-        let snapshot_matches = match &expected_snapshot {
-            Some(snapshot) => match current_snapshot_matches(snapshot) {
-                Ok(matches) => matches,
-                Err(err) => {
-                    complete_runtime_login(
-                        completion,
-                        RuntimeLoginResult::Transient(err.to_string()),
-                    );
-                    return Ok(None);
-                }
-            },
-            None => current_account_id_matches(&prepared.account_id)?,
-        };
-        if !snapshot_matches {
-            complete_runtime_login(completion, RuntimeLoginResult::Stale);
-            return Ok(None);
-        }
-
         match self.pending_login_status_and_merge_notification(
             &prepared.account_id,
             expected_snapshot.as_ref(),
@@ -2736,7 +2901,6 @@ impl InternalResponseOutcome {
 
 impl ProxyState {
     fn handle_internal_response(&mut self, value: &Value) -> InternalResponseOutcome {
-        self.clear_expired_pending_logins(Instant::now());
         let Some(request_id) = value.get("id").and_then(Value::as_str) else {
             return InternalResponseOutcome::forward();
         };
@@ -2784,19 +2948,42 @@ impl ProxyState {
                         },
                     }
                 };
-                if result == RuntimeLoginResult::Success {
-                    let account_changed = self
-                        .app_server_account_id
-                        .as_deref()
-                        .is_some_and(|current| current != account_id);
-                    let previous_label = self.app_server_account_label.clone();
+                let account_changed = self
+                    .app_server_account_id
+                    .as_deref()
+                    .is_some_and(|current| current != account_id);
+                let previous_label = self.app_server_account_label.clone();
+                // Even a superseded command can have installed its credentials.
+                // Track reality for refresh; only its success notice is stale.
+                if response_to_result(value).is_ok() {
                     self.set_runtime_loaded_auth(loaded_auth);
+                }
+                if result == RuntimeLoginResult::Success {
                     client_notification = success_notification.and_then(|notification| {
                         runtime_login_success_client_notification_if_needed(
                             notification,
                             previous_label.as_deref(),
                             account_changed,
                         )
+                    });
+                    self.deferred_login_failure = None;
+                } else if matches!(
+                    result,
+                    RuntimeLoginResult::Transient(_) | RuntimeLoginResult::Terminal(_)
+                ) {
+                    // The caller already received Deferred while the turn was
+                    // active. Deliver the actual RPC failure on its next poll
+                    // so the existing bounded retry policy still applies.
+                    if self.deferred_login.as_ref().is_some_and(|command| {
+                        command.prepared.account_id == account_id
+                            && command.expected_snapshot == expected_snapshot
+                    }) {
+                        self.deferred_login = None;
+                    }
+                    self.deferred_login_failure = Some(DeferredLoginFailure {
+                        account_id,
+                        snapshot: expected_snapshot,
+                        result: result.clone(),
                     });
                 }
                 complete_runtime_login(completion, result);
@@ -2923,8 +3110,6 @@ async fn handle_app_server_proxy_message(
     let mut auto_switch_trigger = RateLimitAutoSwitchTrigger::None;
     let mut should_forward = true;
     let mut client_notification = None;
-    state.clear_expired_pending_logins(Instant::now());
-
     if let Some(value) = message_json(&message)? {
         let internal_response = state.handle_internal_response(&value);
         if internal_response.handled {
@@ -2934,8 +3119,23 @@ async fn handle_app_server_proxy_message(
             && value.get("method").and_then(Value::as_str)
                 == Some("account/chatgptAuthTokens/refresh")
         {
-            if let Some(loaded_auth) = handle_server_request(app_server_write, value).await? {
-                state.set_runtime_loaded_auth(loaded_auth);
+            let mut request = value;
+            let fallback = if state.pending_login_account_id.is_none() {
+                state.runtime_auth_state.loaded.as_ref()
+            } else {
+                None
+            };
+            if pin_refresh_to_runtime_account(&mut request, fallback) {
+                if let Some(loaded_auth) = handle_server_request(app_server_write, request).await? {
+                    state.set_runtime_loaded_auth(loaded_auth);
+                }
+            } else {
+                send_error_response(
+                    app_server_write,
+                    request.get("id").cloned(),
+                    "Cannot refresh credentials without a known running account identity",
+                )
+                .await?;
             }
             should_forward = false;
         } else if usage_limit_error_requires_switch(&value) {
@@ -3258,6 +3458,37 @@ where
 struct RefreshedExternalAuth {
     account: StoredAccount,
     payload: ExternalAuthPayload,
+}
+
+fn pin_refresh_to_runtime_account(request: &mut Value, loaded: Option<&RuntimeLoadedAuth>) -> bool {
+    // Disk auth can already name a replacement while the current turn still
+    // belongs to the previous account. Missing previousAccountId must not turn
+    // a token-refresh callback into an uncoordinated identity change.
+    if request
+        .pointer("/params/previousAccountId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+    {
+        return true;
+    }
+    if let Some(loaded) = loaded {
+        let params = request
+            .as_object_mut()
+            .expect("JSON-RPC request")
+            .entry("params")
+            .or_insert_with(|| json!({}));
+        if params.is_null() {
+            *params = json!({});
+        }
+        if let Some(params) = params.as_object_mut() {
+            params.insert(
+                "previousAccountId".to_string(),
+                json!(loaded.chatgpt_account_id),
+            );
+            return true;
+        }
+    }
+    false
 }
 
 async fn refresh_external_auth(
@@ -5302,7 +5533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_internal_login_success_with_stale_generation_is_ignored() {
+    async fn proxy_stale_login_success_tracks_applied_auth_without_notifying() {
         let (background_tx, mut background_rx) = mpsc::channel(2);
         let coordinator = shared_runtime_auto_switch_coordinator();
         assert_eq!(
@@ -5350,7 +5581,7 @@ mod tests {
                 .expect("login completion should be sent"),
             RuntimeLoginResult::Stale
         );
-        assert_eq!(state.app_server_account_id, None);
+        assert_eq!(state.app_server_account_id.as_deref(), Some("account-a"));
         assert_eq!(state.app_server_snapshot, None);
         assert_eq!(state.pending_login_account_id, None);
     }
