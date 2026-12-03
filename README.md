@@ -62,8 +62,8 @@ Run `codex-switch --help` to list every command, or
 
 `run` starts `codex app-server`, launches the remote Codex TUI through a local WebSocket proxy, and
 monitors usage signals. Usage-limit errors and hard-limit notifications trigger recovery attempts;
-best-effort checks also run in the background. A usable replacement can be applied to the running
-app-server without restarting the TUI.
+best-effort checks also run in the background. A usable replacement is applied to the running
+app-server after active turns finish, without restarting the TUI or automatically replaying work.
 
 Runtime switching requires ChatGPT OAuth accounts. API key accounts can still be stored and used
 for explicit switches, but they are not usage-checkable and cannot be hot-loaded into a managed

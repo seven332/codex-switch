@@ -56,9 +56,27 @@ Codex app-server without restarting the TUI:
 - Best-effort background checks run every 15–45 minutes.
 - `codex-switch switch <name-or-id>` from another shell is hot-loaded by managed sessions.
 
-Normal rate-limit updates do not block the TUI on usage API calls. An in-flight request may keep
-the auth it started with, so the request that first reports a usage-limit error can fail before the
-next turn uses the replacement account.
+Normal rate-limit updates do not block the TUI on usage API calls. Selecting a replacement and
+applying it to a running session are separate steps: runtime login waits until the active turns
+finish, fail, or are cancelled by the user. This includes other loaded threads and subagents;
+waiting for approval or user input still counts as active work. Long-running turns can delay a
+switch indefinitely. codex-switch does not automatically cancel or replay a turn.
+
+Before logging in, the proxy checks the app-server's loaded thread states and briefly holds new
+client requests until login finishes. Stream output, approval replies, and cancellation continue
+to flow. If thread state cannot be established (including unsupported server APIs), the switch
+stays deferred and the session continues on its existing account. An ambiguous login timeout
+closes the proxy rather than allowing new work to race an unknown login outcome.
+
+The on-disk current account can already be the selected replacement while a managed session is
+still finishing work on the previous account. Token refresh remains tied to that session's
+running account, and the TUI switch notification is emitted only after successful runtime login.
+Each managed session waits for its own activity to finish.
+
+An account that runs out of quota can still fail its current turn before the next turn uses the
+replacement. Waiting avoids changing identity underneath an active response (which recent Codex
+versions can reject with `application network permission was revoked`); it does not migrate an
+in-flight response or suppress unrelated network-policy errors.
 
 Runtime switching requires ChatGPT OAuth accounts. API key accounts are not usage-checkable and
 cannot be applied to a running app-server. Explicitly switching to one still updates `auth.json`
